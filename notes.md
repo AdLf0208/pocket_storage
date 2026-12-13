@@ -753,12 +753,143 @@ keep the exact numbers); tier-4 slots past the sixth row and non-pickup clicks a
 carried. All slice-2 behaviour (tiers, upgrades, gestures, locked containers) is re-proven in
 game at the new pin."*
 
+## Pickup absorption (2026-12-13)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.7**,
+`pocketstorage.hmod` **50,982 B**
+`0853c7c75961701c1be8b6e51229487507b2b172d638f350d3c2c4b532dd432a`, 33 entries
+(was 0.2.6, 47,689 B, `ae5ccf78…df34`). Held, not published by this slice
+(0.2.6 was just published; the orchestrator appends via the publisher).
+
+### Gate first, per part (`evidence/pocketstorage/pickup-11cd443/gate-pickup.txt`)
+
+Slot status first: 5/5 running, no pocketstorage lease or waiter — nothing to adopt.
+
+Upstream (Flanks255/PocketStorage `@7257f80`, clone re-read for this gate):
+`PocketStorage.java:93-105` — the Pre listener stands down while sneaking, while
+its own menu is open, and under a pickup delay, then scans inventory slots
+0..=35 in order. `PocketStorageUnit.java:89-109` — the first slot holding the
+same item and components absorbs (capped at capacity), the ground stack is
+zeroed, pickup refused: the excess is **voided**. No matching slot means vanilla
+proceeds, so a new kind never fills on pickup.
+
+| Part | Verdict |
+|---|---|
+| `item_picked_up` (Pre) | present, but blocked(ItemEntityRef::stack in item_picked_up for host player): the pin's own pickup pass lifts dropped items out of the level before asking, so the handle reads no stack (nor delay) for the integrated player. Usable for LAN guests only; not shipped |
+| `item_picked_up_post` | **shipped**: whole-stack pickups (creative always takes whole); `original` is handed over explicitly and the entity is lent back while mods hear it |
+| `item_picked_up_partial` | **shipped** (same handler): survival partial pickups; the ground remainder starts in `remaining` and is voided with the excess |
+| `EntityRef::discard` | present, not needed: `*remaining = None` empties the entity and the engine removes it |
+| unit write + loose extraction | **shipped**: `write_unit_slot` (menu-proven) and `ItemPlace::PlayerSlot` extraction in a transaction (`/psu put`-proven), with rollback |
+| `ItemPart::tooltip` | present at 11cd443; deferred (below) |
+
+Recorded deviation: upstream absorbs in Pre, this port in post/partial — vanilla
+has already added the taken part to the inventory when the notice fires, so the
+handler writes the unit first, takes exactly the taken loose plain items back
+out, and empties the ground remainder. End states match upstream (unit topped
+up, loose inventory unchanged, ground entity gone, excess nowhere); the vanilla
+picked-up stat and take sound have already run, where upstream's Pre-cancel
+plays its own sound and no stat. Sneaking and an open unit menu leave the
+vanilla pickup exactly as landed, upstream's stand-down end state.
+
+### What it adds
+
+- **`Contents::absorb_pickup`** (`src/runtime.rs`): a plain ground stack matching
+  a held slot absorbs `min(room, count)` and voids the rest, full slot included
+  (voids all, unit unchanged); a non-plain stack, a unit, an empty stack and a
+  kind not held all return `None` — left alone. No empty slot ever fills on pickup.
+- **`item_picked_up_post` / `item_picked_up_partial`** (`src/lib.rs`): sneak and
+  open-menu gates, first unit in inventory 0..=35 (off hand and armour excluded,
+  upstream's scan) holding the kind wins, unit written before any extraction,
+  a shortfall extracting the loose items rolls the unit back and reinserts.
+
+### TDD (red first)
+
+`pickup-11cd443/sdk-pickup-test-red.log`: the four pickup tests written before
+the rule existed — `cargo test` failed to compile (9 errors: `PickupAbsorb` and
+`absorb_pickup` not found), `EXIT:101`. Green after: **38 passed** (34 carried +
+4 pickup), `sdk-test-final.log`.
+
+### Ladder (`pickup-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test-final.log` — 38 passed, `EXIT:0` |
+| fmt | forwarded `--check` diffs (3 spots) applied locally, then forwarded `--check` clean (`sdk-fmt.log`, `EXIT:0`) |
+| clippy | `-D warnings` `EXIT:0`, 0 warnings (`sdk-clippy.log`); the stale generated `Cargo.lock` (0.2.6) was removed after the bump, so test/clippy ran offline without `--locked` |
+| build ×2 | byte-identical, `0853c7c7…432a` both (`cmp` clean, `sdk-build1.log`/`sdk-build2.log`) |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 50,982 B, `EXIT:0` (`sdk-check.log`) |
+| fits | `11cd443  made for`, `FITS_EXIT:0` — **forwarded** this time (`sdk-check-fits.log`); no scoped-local fits was needed |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | `launcher-build.log` — `native-11cd443-c0d1df198c82 built`, `Compiling pocketstorage (1 of 1)`, 0.2.7. Scoped-local (`BUILD_LOCAL=1`): the legs launch `--offscreen` |
+
+### In game (fresh logs; canonical logs untouched, copies in `pocketstorage-e2e/`)
+
+`pickup-11cd443/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L, I, J in one
+run. Phase L verbatim:
+
+```
+arranged: unit 250/255 diamonds, loose diamonds in inventory: 47
+ground after the pickup: entities=0 count=0 loose diamonds=47 (before 47)
+voided arithmetic: 64 dropped - 5 absorbed - 0 loose delta - 0 on the ground = 59 voided
+ground emeralds under the delay: entities=1 count=64 first={"id":102,"item":{"count":64,"item":"minecraft:emerald"},...}
+under its pickup delay the kind-not-held stack stays on the ground, exact: 1 entity of 64 emeralds, unit unchanged
+ground emeralds after the touch: entities=0 loose emeralds=64 (before 0)
+without the delay vanilla took the kind-not-held stack into the inventory (64 exact) and the unit absorbed and voided none of it
+pickup PASS: unit 250/255 + dropped 64 diamonds -> unit 255 parsed exact, ground entity gone parsed (0 entities, 0 count), loose inventory unchanged so 59 voided
+```
+
+Vision: `pickup-11cd443/menu-screen.png` (read back after the default run) shows
+the chest screen titled `pocketstorage:psu_1: 2 of 8 kinds, 265 items`, a diamond
+stack showing 64 in slot 300 and cobblestone showing 10 in slot 301, the player
+inventory below — agreeing with the parsed screen JSON of phase K in the same run.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, I, J) |
+| pickup selftest | `e2e-pickup-selftest.log` (`PICKUP_SELFTEST=1`) | FAIL + `EXIT:1` at L (asserts 250, unit holds 255) |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control-11cd443.log` (unmodded game) | FAIL + `EXIT:1` at A (id unknown) |
+
+Copies in `evidence/pocketstorage-e2e/` as `e2e-launcher-11cd443-pickup*.log`;
+the canonical logs are untouched. `fail()`'s verdict-in-tail restatement is
+preserved and visible in every FAIL leg.
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| pickup absorption + voiding | **tested** — phase L: 250/255 + dropped 64 -> 255 parsed, ground entity gone parsed (0 entities, 0 count), loose inventory unchanged so 59 voided (arithmetic asserted); kind-not-held under pickup delay stays on the ground exact (1 entity, 64), without delay goes to the inventory only (64), unit unchanged both times. The partial-pickup hook shares the handler and the pure rule is unit-tested; the in-game leg is creative (whole pickups), so a survival partial pickup is code-covered, not separately proven in game |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99) — **unchanged, not retried** |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) — **unchanged, not retried** |
+| the tooltip lines | not ported — `ItemPart::tooltip` present at 11cd443, deferred to the next slice (pickup minimum first) |
+| everything else (tiers, recipes, gestures, lock, menu, drop/relaunch) | tested — phases A–K, I, J in the same run, unchanged from the recut slice |
+
+**Changelog for the resubmission** (verbatim): *"0.2.7 adds pickup absorption:
+picking up an item the carried unit already holds puts what fits straight into
+that slot and voids the excess (250 of 255 diamonds plus a dropped 64 reads 255,
+the ground stack gone, 59 voided), while a kind the unit does not hold is left
+to vanilla pickup exactly as before. Sneaking and an open unit menu stand the
+absorption down, as upstream's listener does. All earlier behaviour (tiers,
+upgrades, gestures, locked containers, menu) is re-proven in game at pin
+11cd443."*
+
 ## Next slice
 
-Pickup absorption, the gated-open gap this slice deliberately did not touch: `item_picked_up*`
-is present at `11cd443` (census), and upstream absorbs a ground stack into a matching held-unit
-slot, **voiding the excess**. In-game assertion: hold a unit with a diamond slot at 250/255 with
-room in no other new kind, drop 64 diamonds on the player in the End arena, and assert the unit
-reads 255, the ground entity is gone, and exactly 59 were voided (255 − 250 = 5 absorbed of 64);
-the counterfactual is a kind the unit does not hold, which stays on the ground untouched. It fits
-the machines tier (the unit's own insert rule on a pickup event) and needs no menu work.
+The tooltip lines, the last deferred family of the recut slice: upstream's
+`appendHoverText` (`PocketStorageUnit.java:70-87`, jar lang in FINDINGS.md)
+shows the capacity line ("Holds %s different items, up to %s of each."), the
+deposit/withdraw hints, and (advanced) the unit UUID the port does not carry.
+`ItemPart::tooltip` is present at `11cd443` (gate above), so the slice is a
+client half on the machines-tier unit (no server behaviour changes), gated
+first on the tooltip event shape and on how `horizon-ctl` hovers a slot.
+In-game assertion: offscreen launch, unit with known contents in the inventory,
+hover its slot and screenshot — the read-opened PNG must show the exact capacity
+line for the held tier (tier 1: "Holds 8 different items, up to 255 of each.")
+and the deposit/withdraw hints, while the same hover over a plain diamond slot
+shows neither (counterfactual); a `SELFTEST` flip of the expected line must
+exit 1. The advanced-UUID line stays out unless a unit UUID is carried.

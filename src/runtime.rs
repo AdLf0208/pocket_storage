@@ -305,6 +305,31 @@ impl Contents {
         0
     }
 
+    /// Absorbs a ground pickup the way upstream's `pickupEvent` does: into the
+    /// matching slot only, capped at the capacity, the excess voided. `plain` is
+    /// the pick-up stack being nothing but its item id (upstream matches same
+    /// item and same components, and a saved slot is `{id, count}` only).
+    /// Returns `None` — the ground stack is left exactly where vanilla leaves
+    /// it — when the stack is not plain, is a unit, is empty, or its kind is not
+    /// held. A full matching slot still matches: absorbed 0 and the whole stack
+    /// voided, the unit unchanged.
+    pub fn absorb_pickup(&mut self, item: &str, count: u32, plain: bool) -> Option<PickupAbsorb> {
+        if !plain || count == 0 || item.is_empty() || is_unit(item) {
+            return None;
+        }
+        let slot = self.matching(item)?;
+        let held = self.slots[slot].as_ref().map_or(0, |entry| entry.count);
+        let absorbed = self.tier.capacity.saturating_sub(held).min(count);
+        if let Some(entry) = self.slots[slot].as_mut() {
+            entry.count += absorbed;
+        }
+        Some(PickupAbsorb {
+            slot,
+            absorbed,
+            voided: count - absorbed,
+        })
+    }
+
     /// Writes one slot back, or empties it: the glue's path for a deposit's
     /// remainder. A count past the capacity is clamped and a zero count empties.
     pub fn set(&mut self, slot: usize, entry: Option<Entry>) {
@@ -317,6 +342,18 @@ impl Contents {
             count: entry.count.min(capacity),
         });
     }
+}
+
+/// What a ground pickup did to a unit: which slot matched, how many of the
+/// stack went in, and how many were voided with the ground entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickupAbsorb {
+    /// The slot holding the picked-up kind.
+    pub slot: usize,
+    /// How many entered the unit (the slot's room, at most the stack).
+    pub absorbed: u32,
+    /// How many were voided: the stack minus what the slot took.
+    pub voided: u32,
 }
 
 /// How many 9-slot rows a menu showing `slots` unit slots needs, at most the
@@ -881,6 +918,67 @@ mod tests {
             0,
             "a kind the unit does not hold stays in the container"
         );
+    }
+
+    #[test]
+    fn a_pickup_absorbs_into_the_matching_slot_and_voids_the_excess() {
+        // Upstream's pickup (PocketStorageUnit.pickupEvent): a ground stack whose
+        // kind the unit already holds goes into that slot capped at the capacity,
+        // and the rest is voided with the ground stack — 250 + 64 at tier 1 is
+        // 255 held and 59 gone, not 59 left anywhere.
+        let mut unit = contents(TIER1, &[(0, "minecraft:diamond", 250)]);
+        assert_eq!(
+            unit.absorb_pickup("minecraft:diamond", 64, true),
+            Some(PickupAbsorb {
+                slot: 0,
+                absorbed: 5,
+                voided: 59,
+            })
+        );
+        assert_eq!(unit.get(0), Some(&Entry::new("minecraft:diamond", 255)));
+        assert_eq!(unit.total(), 255);
+    }
+
+    #[test]
+    fn a_pickup_of_a_kind_the_unit_does_not_hold_is_left_alone() {
+        // Upstream matches a held slot only: a new kind never fills an empty slot
+        // on pickup (that is what `/psu put` and the menu are for), so the ground
+        // stack stays exactly where vanilla leaves it.
+        let mut unit = contents(TIER1, &[(0, "minecraft:cobblestone", 10)]);
+        assert_eq!(unit.absorb_pickup("minecraft:diamond", 64, true), None);
+        assert_eq!(unit.get(0), Some(&Entry::new("minecraft:cobblestone", 10)));
+        assert_eq!(unit.get(1), None, "no empty slot took the new kind");
+        let mut empty = Contents::new(TIER1);
+        assert_eq!(empty.absorb_pickup("minecraft:diamond", 64, true), None);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_pickup_into_a_full_matching_slot_voids_the_whole_stack() {
+        // Upstream still matches a full slot (insertItem takes 0, the ground stack
+        // is zeroed and pickup refused): the whole stack is voided, unit unchanged.
+        let mut unit = contents(TIER1, &[(2, "minecraft:diamond", 255)]);
+        assert_eq!(
+            unit.absorb_pickup("minecraft:diamond", 64, true),
+            Some(PickupAbsorb {
+                slot: 2,
+                absorbed: 0,
+                voided: 64,
+            })
+        );
+        assert_eq!(unit.get(2), Some(&Entry::new("minecraft:diamond", 255)));
+    }
+
+    #[test]
+    fn a_pickup_refuses_a_stack_that_is_more_than_its_item_id() {
+        // Upstream matches same item AND same components: a plain slot can never
+        // match a damaged or component-bearing stack, and a unit is never stored.
+        let mut unit = contents(TIER1, &[(0, "minecraft:diamond", 250)]);
+        assert_eq!(unit.absorb_pickup("minecraft:diamond", 64, false), None);
+        assert_eq!(unit.get(0), Some(&Entry::new("minecraft:diamond", 250)));
+        let mut nested = contents(TIER1, &[(0, "pocketstorage:psu_1", 1)]);
+        assert_eq!(nested.absorb_pickup("pocketstorage:psu_1", 1, true), None);
+        assert_eq!(nested.absorb_pickup("minecraft:diamond", 0, true), None);
     }
 
     #[test]

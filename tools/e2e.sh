@@ -42,10 +42,17 @@
 #     withdraws one stack to the cursor and a click deposits the cursor stack
 #     back, both exact in the unit's component and the inventory.
 #
+#  L  pickup absorption: a unit holding 250/255 diamonds absorbs a dropped
+#     stack of 64 on pickup — unit reads 255, the ground entity is gone and
+#     the loose inventory is unchanged (59 voided). A kind the unit does not
+#     hold is never absorbed: under a pickup delay it stays on the ground
+#     (exact count), without one vanilla puts it in the inventory only.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
 # so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
 # withdraw-count assertion (it must FAIL too), so the menu family has its own.
+# PICKUP_SELFTEST=1 flips L's absorbed-count assertion (it must FAIL too).
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -53,6 +60,7 @@ export LC_ALL=C
 CONTROL=${CONTROL:-0}
 SELFTEST=${SELFTEST:-0}
 MENU_SELFTEST=${MENU_SELFTEST:-0}
+PICKUP_SELFTEST=${PICKUP_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -192,6 +200,21 @@ container_count() { # container_count X Y Z ITEM
 }
 
 container_total() { ctl container "$1" "$2" "$3" | jq -r '[.slots[] | select(.item != null) | .count] | add // 0'; }
+
+# Dropped item entities of ITEM near the player: how many entities, and the
+# total count they hold (both parsed from the `ctl entities` reply).
+ground_entities() { # ground_entities ITEM [RANGE]
+    ctl entities "${2:-8}" | jq -r --arg item "$1" \
+        '[.entities[] | select(.kind == "item" and .item.item == $item)] | length'
+}
+ground_count() { # ground_count ITEM [RANGE]
+    ctl entities "${2:-8}" | jq -r --arg item "$1" \
+        '[.entities[] | select(.kind == "item" and .item.item == $item) | .item.count] | add // 0'
+}
+ground_first() { # ground_first ITEM [RANGE]
+    ctl entities "${2:-8}" | jq -c --arg item "$1" \
+        '[.entities[] | select(.kind == "item" and .item.item == $item)] | first'
+}
 
 # Stand two blocks west of the chest and click one of its faces.
 aim_chest() { # aim_chest FACE [X]
@@ -455,6 +478,87 @@ ctl close >/dev/null
 ctl wait 6 >/dev/null
 echo "menu PASS: title and slots exact, one stack withdrawn (255 -> 191) and deposited back (191 -> 255) through menu clicks, inventory exact at both ends"
 
+echo "== L: pickup absorption — a held kind absorbs on pickup and voids the excess =="
+# A fresh unit at exactly 250/255 diamonds (the menu's unit above is spent).
+ctl command "execute in minecraft:the_end run kill @e[type=item]" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "item replace entity @s hotbar.0 with $UNIT 1" >/dev/null
+ctl wait 6 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "give @s minecraft:diamond 250" >/dev/null
+ctl wait 6 >/dev/null
+say "psu put minecraft:diamond 250"
+ctl wait 12 >/dev/null
+read_unit
+[ "${S0_COUNT:-}" = 250 ] || fail "the pickup fixture unit holds ${S0_COUNT:-none} diamonds, expected 250"
+LOOSE_DIAMONDS_BEFORE=$(ctl inventory | jq -r '.counts["minecraft:diamond"] // 0')
+echo "  arranged: unit 250/255 diamonds, loose diamonds in inventory: $LOOSE_DIAMONDS_BEFORE"
+echo "  summon 64 diamonds on the ground: $(ctl command "execute in minecraft:the_end run summon minecraft:item $((X0 + 1)).5 102 0.5 {Item:{id:\"minecraft:diamond\",count:64},PickupDelay:0s}")"
+ctl wait 20 >/dev/null
+echo "  ground before the touch: entities=$(ground_entities minecraft:diamond) count=$(ground_count minecraft:diamond) first=$(ground_first minecraft:diamond)"
+ctl command "execute in minecraft:the_end run tp @s $((X0 + 1)).5 101 0.5" >/dev/null
+ctl wait 60 >/dev/null
+GROUND_AFTER=$(ground_entities minecraft:diamond)
+GROUND_COUNT_AFTER=$(ground_count minecraft:diamond)
+LOOSE_DIAMONDS_AFTER=$(ctl inventory | jq -r '.counts["minecraft:diamond"] // 0')
+echo "  ground after the pickup: entities=$GROUND_AFTER count=$GROUND_COUNT_AFTER loose diamonds=$LOOSE_DIAMONDS_AFTER (before $LOOSE_DIAMONDS_BEFORE)"
+[ "$GROUND_AFTER" = 0 ] || fail "the ground diamond entity is still there ($GROUND_AFTER entities, $GROUND_COUNT_AFTER diamonds), expected gone"
+[ "$GROUND_COUNT_AFTER" = 0 ] || fail "the ground still holds $GROUND_COUNT_AFTER diamonds, expected 0"
+read_unit
+if [ "$PICKUP_SELFTEST" = 1 ]; then
+    echo "(pickup-selftest: asserting the unit still holds 250 diamonds)"
+    [ "${S0_COUNT:-}" = 250 ] || fail "pickup-selftest: the unit holds ${S0_COUNT:-nothing} diamonds after the pickup, the flipped expectation fails as it must"
+fi
+[ "${S0_COUNT:-}" = 255 ] || fail "after the pickup the unit holds ${S0_COUNT:-nothing} diamonds, expected 255 (250 + 5 absorbed)"
+[ "$KINDS" = 1 ] && [ "$TOTAL" = 255 ] || fail "after the pickup the unit reads $KINDS kinds / $TOTAL items, expected 1 / 255"
+[ "$LOOSE_DIAMONDS_AFTER" = "$LOOSE_DIAMONDS_BEFORE" ] \
+    || fail "loose diamonds are $LOOSE_DIAMONDS_AFTER after the pickup, expected $LOOSE_DIAMONDS_BEFORE unchanged (the absorbed 5 came out of the ground stack, not the inventory)"
+VOIDED=$((64 - 5 - (LOOSE_DIAMONDS_AFTER - LOOSE_DIAMONDS_BEFORE) - GROUND_COUNT_AFTER))
+echo "  voided arithmetic: 64 dropped - 5 absorbed - 0 loose delta - $GROUND_COUNT_AFTER on the ground = $VOIDED voided"
+[ "$VOIDED" = 59 ] || fail "the voided count computes to $VOIDED, expected 59"
+echo "  the unit absorbed 5 into its diamond slot (250 -> 255), the ground entity is gone, and 59 were voided"
+
+echo "== L counterfactual: a kind the unit does not hold is never absorbed =="
+EMERALD_LOOSE_BEFORE=$(ctl inventory | jq -r '.counts["minecraft:emerald"] // 0')
+echo "  summon 64 emeralds with a pickup delay: $(ctl command "execute in minecraft:the_end run summon minecraft:item $((X0 + 1)).5 102 3.5 {Item:{id:\"minecraft:emerald\",count:64},PickupDelay:32767s}")"
+ctl wait 20 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $((X0 + 1)).5 101 3.5" >/dev/null
+ctl wait 40 >/dev/null
+EMERALD_GROUND_ENTITIES=$(ground_entities minecraft:emerald)
+EMERALD_GROUND_COUNT=$(ground_count minecraft:emerald)
+echo "  ground emeralds under the delay: entities=$EMERALD_GROUND_ENTITIES count=$EMERALD_GROUND_COUNT first=$(ground_first minecraft:emerald)"
+[ "$EMERALD_GROUND_ENTITIES" = 1 ] || fail "the delayed emerald entity is not on the ground ($EMERALD_GROUND_ENTITIES entities), expected exactly 1 present"
+[ "$EMERALD_GROUND_COUNT" = 64 ] || fail "the delayed ground emeralds count $EMERALD_GROUND_COUNT, expected exactly 64 present"
+read_unit
+[ "${S0_COUNT:-}" = 255 ] || fail "the unit changed under the delayed emerald (${S0_COUNT:-nothing} diamonds), expected 255 unchanged"
+[ "$(ctl inventory | jq -r '.counts["minecraft:emerald"] // 0')" = "$EMERALD_LOOSE_BEFORE" ] \
+    || fail "the delayed emerald pickup reached the inventory, expected loose emeralds unchanged at $EMERALD_LOOSE_BEFORE"
+echo "  under its pickup delay the kind-not-held stack stays on the ground, exact: 1 entity of 64 emeralds, unit unchanged"
+ctl command "execute in minecraft:the_end run kill @e[type=item]" >/dev/null
+ctl wait 6 >/dev/null
+[ "$(ground_entities minecraft:emerald)" = 0 ] || fail "the delayed emerald cleanup left entities behind"
+echo "  summon 64 emeralds with no pickup delay: $(ctl command "execute in minecraft:the_end run summon minecraft:item $((X0 + 1)).5 102 3.5 {Item:{id:\"minecraft:emerald\",count:64},PickupDelay:0s}")"
+ctl wait 20 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $((X0 + 1)).5 101 3.5" >/dev/null
+ctl wait 60 >/dev/null
+EMERALD_GROUND_AFTER=$(ground_entities minecraft:emerald)
+EMERALD_LOOSE_AFTER=$(ctl inventory | jq -r '.counts["minecraft:emerald"] // 0')
+echo "  ground emeralds after the touch: entities=$EMERALD_GROUND_AFTER loose emeralds=$EMERALD_LOOSE_AFTER (before $EMERALD_LOOSE_BEFORE)"
+[ "$EMERALD_GROUND_AFTER" = 0 ] || fail "the undelayed emerald entity is still on the ground ($EMERALD_GROUND_AFTER), expected vanilla pickup"
+[ "$EMERALD_LOOSE_AFTER" = $((EMERALD_LOOSE_BEFORE + 64)) ] \
+    || fail "loose emeralds are $EMERALD_LOOSE_AFTER, expected $((EMERALD_LOOSE_BEFORE + 64)) (vanilla took all 64, the unit none)"
+read_unit
+[ "${S0_COUNT:-}" = 255 ] && [ "$KINDS" = 1 ] \
+    || fail "the unit absorbed a kind it does not hold (${S0_COUNT:-nothing} diamonds in $KINDS kinds), expected 255 in 1 kind unchanged"
+echo "  without the delay vanilla took the kind-not-held stack into the inventory (64 exact) and the unit absorbed and voided none of it"
+ctl command "clear @s minecraft:emerald" >/dev/null
+ctl wait 6 >/dev/null
+[ "$(ctl inventory | jq -r '.counts["minecraft:emerald"] // 0')" = 0 ] || fail "the emerald cleanup left loose emeralds behind"
+echo "pickup PASS: unit 250/255 + dropped 64 diamonds -> unit 255 parsed exact, ground entity gone parsed (0 entities, 0 count), loose inventory unchanged so 59 voided; kind-not-held stays on the ground exact under pickup delay and goes to the inventory only without one, unit unchanged both times"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -514,4 +618,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed"

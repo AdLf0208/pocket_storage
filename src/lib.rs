@@ -23,15 +23,16 @@ pub mod runtime;
 use mod_api::{
     self, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component, CraftingGrid,
     CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host, HostSide,
-    HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart, ItemPlace,
-    ItemResource, ItemStack, LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent,
-    MenuRef, MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag,
-    TagsUpdatedEvent, Text, UseItemEvent,
+    HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart,
+    ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ItemPlace, ItemResource, ItemStack,
+    LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace,
+    MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RegistrationContext,
+    RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag, TagsUpdatedEvent, Text,
+    UseItemEvent,
 };
 
 use crate::runtime::{
-    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, Tier,
+    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
     container_allows_transfer, is_unit, menu_click_plan, menu_rows, tier_of,
 };
 
@@ -210,6 +211,31 @@ impl Hooks for Mod {
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
         forget_open(event.uuid, event.window);
         let _ = host;
+    }
+
+    /// The whole ground stack went into the player's inventory: if a unit they
+    /// carry already holds that kind, the absorbed part moves into the unit and
+    /// the excess is voided (upstream's Pre-event absorption, heard here because
+    /// the Pre handle reads no stack for the host player — see `on_item_picked_up`).
+    fn item_picked_up_post(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut ItemPickedUpPostEvent<'_>,
+    ) {
+        let taken = event.original.count();
+        on_item_picked_up(host, event.player, event.original, taken, event.remaining);
+    }
+
+    /// Part of the ground stack went in and the rest stayed: the same absorption
+    /// over the whole original stack, the ground remainder voided with it.
+    fn item_picked_up_partial(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut ItemPickedUpPartialEvent<'_>,
+    ) {
+        let on_ground = event.remaining.as_ref().map_or(0, ItemStack::count);
+        let taken = event.original.count().saturating_sub(on_ground);
+        on_item_picked_up(host, event.player, event.original, taken, event.remaining);
     }
 }
 
@@ -666,6 +692,159 @@ fn open_slot(uuid: u128, window: i32) -> Option<u32> {
     open.iter()
         .find(|menu| menu.uuid == uuid && menu.window == window)
         .map(|menu| menu.slot)
+}
+
+/// Whether this mod has a unit menu open for the player (upstream's pickup
+/// listener also stands down while its own screen is open). A recorded window
+/// the engine no longer has does not count, so a stale registry row can never
+/// disable absorption after the menu closed.
+fn has_open_menu(host: &dyn ServerHost, uuid: u128) -> bool {
+    OPEN_MENUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|menu| menu.uuid == uuid && host.menu(uuid, menu.window).is_some())
+}
+
+/// Pickup absorption, heard after vanilla's `Inventory.add` took `taken` of
+/// the ground stack `original` (the whole stack on a post pickup, part of it
+/// on a partial one; the rest is still on the ground in `remaining`).
+///
+/// Upstream absorbs in the Pre event, but at this pin the Pre hook's item
+/// handle reads no stack for the host player — its pickup pass lifts the
+/// dropped items out of the level before asking — while post/partial hand the
+/// mod `original` explicitly and lend the entity back. The end state is the
+/// same: the matching unit takes what its slot has room for, the loose items
+/// vanilla just added leave the inventory, the ground remainder is emptied,
+/// and the excess is nowhere. Sneaking, an open unit menu, a non-plain stack
+/// and a kind no carried unit holds all leave the vanilla pickup exactly as
+/// it landed, as upstream's listener standing down does.
+fn on_item_picked_up(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    original: &ItemStack,
+    taken: u32,
+    remaining: &mut Option<ItemStack>,
+) {
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    if player.is_secondary_use_active(&*host).unwrap_or(false) || has_open_menu(&*host, uuid) {
+        return;
+    }
+    let total = original.count();
+    let id = original.item().id(&*host);
+    let plain = original.damage() == 0 && original.components().is_none();
+    if !plain || taken == 0 || total == 0 || is_unit(&id) {
+        return;
+    }
+    // Upstream scans the main inventory (0..=35) in order and the first unit
+    // holding the kind absorbs; a unit in the off hand or armour is not it.
+    let mut slots = player.inventory_slots(&*host).unwrap_or_default();
+    slots.sort_unstable_by_key(|(slot, _)| *slot);
+    let mut found: Option<(u32, ItemStack, Contents, Contents, PickupAbsorb)> = None;
+    for (slot, stack) in &slots {
+        if *slot > 35 {
+            continue;
+        }
+        let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+            continue;
+        };
+        let before = read_contents(stack, tier);
+        let mut after = before.clone();
+        let Some(plan) = after.absorb_pickup(&id, total, true) else {
+            continue;
+        };
+        found = Some((*slot, stack.clone(), before, after, plan));
+        break;
+    }
+    let Some((inv_slot, unit_stack, before, after, plan)) = found else {
+        return;
+    };
+    // The unit is written first, so a refused write leaves the vanilla pickup
+    // untouched; a shortfall taking the loose items back rolls it back below.
+    if plan.absorbed > 0 && !write_unit_slot(host, player, inv_slot, &unit_stack, &after) {
+        return;
+    }
+    let extracted = extract_loose(host, player, &id, taken);
+    let got: u32 = extracted.iter().map(|(_, amount)| *amount).sum();
+    if got < taken {
+        if plan.absorbed > 0 {
+            let _ = write_unit_slot(host, player, inv_slot, &unit_stack, &before);
+        }
+        reinsert_loose(host, player, &id, &extracted);
+        return;
+    }
+    // Absorbed part is in the unit; extracted-minus-absorbed and the ground
+    // remainder are voided by emptying the entity here.
+    *remaining = None;
+}
+
+/// Takes up to `want` plain `id` items out of the player's main inventory and
+/// off hand, as `(inventory slot, amount)` records of what moved.
+fn extract_loose(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    id: &str,
+    want: u32,
+) -> Vec<(u32, u32)> {
+    let Some(key) = item_key(&*host, id) else {
+        return Vec::new();
+    };
+    let Some(wanted) = ItemStack::new(key, want.max(1)) else {
+        return Vec::new();
+    };
+    let resource = ItemResource::of(&wanted);
+    let slots = player.inventory_slots(&*host).unwrap_or_default();
+    let mut records: Vec<(u32, u32)> = Vec::new();
+    let _ = host.transaction(|host, tx| {
+        let mut need = want;
+        for (slot, here) in &slots {
+            if need == 0 {
+                break;
+            }
+            if here.item() != key || here.damage() != 0 || here.components().is_some() {
+                continue;
+            }
+            let Some(place_slot) = take_place_of(*slot) else {
+                continue;
+            };
+            let place = ItemPlace::PlayerSlot {
+                player: player.uuid(),
+                slot: place_slot,
+            };
+            let got = place.extract(host, tx, &resource, need.min(here.count()));
+            if got > 0 {
+                records.push((*slot, got));
+                need -= got;
+            }
+        }
+        Ok::<(), ()>(())
+    });
+    records
+}
+
+/// Puts extracted loose items back where `extract_loose` took them from.
+fn reinsert_loose(host: &mut dyn ServerHost, player: PlayerRef, id: &str, records: &[(u32, u32)]) {
+    let Some(key) = item_key(&*host, id) else {
+        return;
+    };
+    let Some(wanted) = ItemStack::new(key, 1) else {
+        return;
+    };
+    let resource = ItemResource::of(&wanted);
+    let _ = host.transaction(|host, tx| {
+        for (slot, amount) in records {
+            if let Some(place_slot) = take_place_of(*slot) {
+                let place = ItemPlace::PlayerSlot {
+                    player: player.uuid(),
+                    slot: place_slot,
+                };
+                let _ = place.insert(host, tx, &resource, *amount);
+            }
+        }
+        Ok::<(), ()>(())
+    });
 }
 
 /// The unit item's part: plain use opens its menu (upstream's `use` → `PSUGui`).
