@@ -319,6 +319,133 @@ impl Contents {
     }
 }
 
+/// How many 9-slot rows a menu showing `slots` unit slots needs, at most the
+/// six rows a chest menu has. Tier 4's 64 slots do not fit six rows; its menu
+/// shows the first 54 (the rest need paging the pin has no menu for).
+#[must_use]
+pub fn menu_rows(slots: usize) -> u8 {
+    u8::try_from(slots.div_ceil(9))
+        .unwrap_or(u8::MAX)
+        .clamp(1, 6)
+}
+
+/// Which mouse button a menu click used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuButton {
+    /// The left button: a whole stack moves.
+    Left,
+    /// The right button: one item moves.
+    Right,
+}
+
+/// The shape of the stack on the player's cursor, as a click plan sees it:
+/// its item, how many, and whether it is plain (no damage, no extra
+/// components — the only stacks a unit can store).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorStack<'a> {
+    /// The item id, `minecraft:diamond`.
+    pub item: &'a str,
+    /// How many are on the cursor.
+    pub count: u32,
+    /// Whether the stack is more than its item id (damaged or component-bearing).
+    pub plain: bool,
+}
+
+/// What one click in the unit's menu does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuMove {
+    /// Nothing moves.
+    Nothing,
+    /// Take `amount` of `slot`'s entry out of the unit, onto the cursor.
+    Withdraw {
+        /// The unit slot clicked.
+        slot: usize,
+        /// How many move.
+        amount: u32,
+    },
+    /// Put `amount` of the cursor stack into `slot`.
+    Deposit {
+        /// The unit slot clicked.
+        slot: usize,
+        /// How many move.
+        amount: u32,
+    },
+}
+
+/// The move one pickup click in the unit's menu makes. With an empty cursor a
+/// filled slot withdraws one stack at most (upstream's `extractItem` cap; a
+/// right click takes one). With a plain cursor stack a slot takes what it has
+/// room for — its matching entry's room, or a whole capacity in an empty
+/// slot — and a right click places one. A non-plain cursor, a unit, a
+/// different kind in a filled slot, a full slot and a slot past the tier
+/// (menu padding) move nothing.
+#[must_use]
+pub fn menu_click_plan(
+    contents: &Contents,
+    slot: usize,
+    cursor: Option<CursorStack<'_>>,
+    button: MenuButton,
+    max_stack: u32,
+) -> MenuMove {
+    let Some(entry) = contents.slots.get(slot) else {
+        return MenuMove::Nothing;
+    };
+    match cursor {
+        None => {
+            let Some(entry) = entry else {
+                return MenuMove::Nothing;
+            };
+            let amount = match button {
+                MenuButton::Left => entry.count.min(max_stack.max(1)),
+                MenuButton::Right => 1,
+            };
+            MenuMove::Withdraw { slot, amount }
+        }
+        Some(cursor) => {
+            if !cursor.plain || cursor.count == 0 || is_unit(cursor.item) {
+                return MenuMove::Nothing;
+            }
+            let space = match entry {
+                Some(held) if held.item == cursor.item => contents.room(cursor.item),
+                Some(_) => return MenuMove::Nothing,
+                None => contents.tier.capacity,
+            };
+            if space == 0 {
+                return MenuMove::Nothing;
+            }
+            let amount = match button {
+                MenuButton::Left => cursor.count.min(space),
+                MenuButton::Right => space.min(1),
+            };
+            MenuMove::Deposit { slot, amount }
+        }
+    }
+}
+
+impl Contents {
+    /// The menu's slots: the unit's first slots in order, with their exact
+    /// counts, padded with empties to whole rows. Tier 4 shows 54 of 64.
+    #[must_use]
+    pub fn menu_view(&self) -> Vec<Option<Entry>> {
+        let rows = usize::from(menu_rows(self.len()));
+        let mut view: Vec<Option<Entry>> = self.slots.iter().take(rows * 9).cloned().collect();
+        view.resize_with(rows * 9, || None);
+        view
+    }
+
+    /// The menu's title line: the tier's item and its exact totals.
+    #[must_use]
+    pub fn menu_title(&self) -> String {
+        format!(
+            "{}: {} of {} kinds, {} items",
+            self.tier.item,
+            self.filled(),
+            self.len(),
+            self.total()
+        )
+    }
+}
+
 /// One cell of an upgrade recipe's 3×3 pattern: nothing, an item, or an item tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatternCell {
@@ -480,6 +607,8 @@ pub enum Action {
     Put { item: String, count: u32 },
     /// List the held unit's contents.
     List,
+    /// Open the held unit's menu (upstream's `/psu open`).
+    Open,
     /// The usage text.
     Help,
     /// Another mod's command, or one this port does not have.
@@ -518,6 +647,7 @@ pub fn parse(line: &str) -> Action {
                 count,
             }
         }
+        Some("open") => Action::Open,
         Some("help") | None => Action::Help,
         Some(_) => Action::Unknown,
     }
@@ -847,6 +977,11 @@ mod tests {
         );
         assert_eq!(parse("other list"), Action::Unknown);
         assert_eq!(parse("psu take minecraft:diamond 1"), Action::Unknown);
+        assert_eq!(
+            parse("psu open"),
+            Action::Open,
+            "the upstream open command opens the held unit's menu"
+        );
     }
 
     #[test]
@@ -989,7 +1124,7 @@ mod tests {
             asked.borrow_mut().push(tag.to_owned());
             // Gold arrives under both the convention tag and vanilla's own, which is
             // the compatibility the campaign rule asks for: either answer accepts it.
-            (tag == "c:ingots/gold" && key == 1) || (tag == "minecraft:gold_ingots" && key == 1)
+            (tag == "c:ingots/gold" || tag == "minecraft:gold_ingots") && key == 1
         };
         let mut unit = tier2_grid(1, 3, 10);
         unit[4] = Some(10);
@@ -1064,6 +1199,163 @@ mod tests {
             }
             assert_eq!(cells[4], PatternCell::Stack(recipe.unit().to_owned()));
         }
+    }
+
+    // The screen/menu slice: the unit's contents shown in a chest-shaped menu
+    // (9 slots a row) and the one-stack deposit/withdraw a click on it makes.
+    // The counts a slot shows are the unit's own, past a vanilla stack size;
+    // a click moves at most one vanilla stack, as upstream's `extractItem`
+    // caps a take at the item's stack size.
+
+    #[test]
+    fn the_menu_has_one_row_per_nine_slots_and_never_more_than_six() {
+        assert_eq!(menu_rows(0), 1, "an empty view still opens one row");
+        assert_eq!(menu_rows(8), 1, "tier 1 fits one row");
+        assert_eq!(menu_rows(9), 1);
+        assert_eq!(menu_rows(10), 2);
+        assert_eq!(menu_rows(16), 2, "tier 2 fits two rows");
+        assert_eq!(menu_rows(32), 4, "tier 3 fits four rows");
+        assert_eq!(
+            menu_rows(64),
+            6,
+            "tier 4 is capped at the chest menu's six rows"
+        );
+    }
+
+    #[test]
+    fn the_menu_view_shows_the_units_slots_in_order_with_their_exact_counts() {
+        let unit = contents(
+            TIER1,
+            &[
+                (0, "minecraft:diamond", 255),
+                (1, "minecraft:cobblestone", 10),
+            ],
+        );
+        let view = unit.menu_view();
+        assert_eq!(
+            view.len(),
+            9,
+            "one row of nine, slots past the tier are padding"
+        );
+        assert_eq!(view[0], Some(Entry::new("minecraft:diamond", 255)));
+        assert_eq!(view[1], Some(Entry::new("minecraft:cobblestone", 10)));
+        assert!(view[2..].iter().all(Option::is_none));
+
+        let wide = Contents::new(TIER4);
+        assert_eq!(
+            wide.menu_view().len(),
+            54,
+            "tier 4 shows its first 54 slots"
+        );
+        assert!(wide.menu_view().iter().all(Option::is_none));
+
+        let tier2 = contents(TIER2, &[(15, "minecraft:emerald", 7)]);
+        let view = tier2.menu_view();
+        assert_eq!(view.len(), 18);
+        assert_eq!(view[15], Some(Entry::new("minecraft:emerald", 7)));
+    }
+
+    #[test]
+    fn a_menu_click_with_an_empty_cursor_withdraws_one_stack_at_most() {
+        let unit = contents(TIER1, &[(0, "minecraft:diamond", 255)]);
+        assert_eq!(
+            menu_click_plan(&unit, 0, None, MenuButton::Left, 64),
+            MenuMove::Withdraw {
+                slot: 0,
+                amount: 64
+            },
+            "a left click takes one vanilla stack, upstream's extract cap"
+        );
+        assert_eq!(
+            menu_click_plan(&unit, 0, None, MenuButton::Right, 64),
+            MenuMove::Withdraw { slot: 0, amount: 1 },
+            "a right click takes one item"
+        );
+        assert_eq!(
+            menu_click_plan(&unit, 1, None, MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "an empty slot gives nothing"
+        );
+        assert_eq!(
+            menu_click_plan(&unit, 8, None, MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "slot 8 is padding past tier 1, not a ninth slot"
+        );
+    }
+
+    #[test]
+    fn a_menu_click_with_a_plain_cursor_deposits_only_what_the_slot_takes() {
+        let unit = contents(TIER1, &[(0, "minecraft:diamond", 250)]);
+        let cursor = CursorStack {
+            item: "minecraft:diamond",
+            count: 64,
+            plain: true,
+        };
+        assert_eq!(
+            menu_click_plan(&unit, 0, Some(cursor), MenuButton::Left, 64),
+            MenuMove::Deposit { slot: 0, amount: 5 },
+            "only the matching slot's room goes in"
+        );
+        assert_eq!(
+            menu_click_plan(&unit, 1, Some(cursor), MenuButton::Right, 64),
+            MenuMove::Deposit { slot: 1, amount: 1 },
+            "a right click places one item into an empty slot"
+        );
+        let cobble = CursorStack {
+            item: "minecraft:cobblestone",
+            count: 10,
+            plain: true,
+        };
+        assert_eq!(
+            menu_click_plan(&unit, 0, Some(cobble), MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "a different kind cannot enter a filled slot"
+        );
+        let fancy = CursorStack {
+            item: "minecraft:diamond",
+            count: 3,
+            plain: false,
+        };
+        assert_eq!(
+            menu_click_plan(&unit, 0, Some(fancy), MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "a stack that is more than its item id cannot be stored"
+        );
+        let nested = CursorStack {
+            item: "pocketstorage:psu_1",
+            count: 1,
+            plain: true,
+        };
+        assert_eq!(
+            menu_click_plan(&unit, 2, Some(nested), MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "a unit cannot hold a unit"
+        );
+        let full = contents(TIER1, &[(0, "minecraft:diamond", 255)]);
+        assert_eq!(
+            menu_click_plan(&full, 0, Some(cursor), MenuButton::Left, 64),
+            MenuMove::Nothing,
+            "a full slot takes nothing"
+        );
+    }
+
+    #[test]
+    fn the_menu_title_names_the_tier_and_its_exact_totals() {
+        let unit = contents(
+            TIER1,
+            &[
+                (0, "minecraft:diamond", 255),
+                (1, "minecraft:cobblestone", 10),
+            ],
+        );
+        assert_eq!(
+            unit.menu_title(),
+            "pocketstorage:psu_1: 2 of 8 kinds, 265 items"
+        );
+        assert_eq!(
+            Contents::new(TIER2).menu_title(),
+            "pocketstorage:psu_2: 0 of 16 kinds, 0 items"
+        );
     }
 
     #[test]

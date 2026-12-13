@@ -12,22 +12,27 @@
 //! what it holds. Sneak + right-click a container deposits all but one of each held
 //! kind into it (upstream's `giveItems` rule); sneak + left-click a container
 //! withdraws the kinds the unit already holds (upstream's `takeItems` rule).
-//! `/psu put|list` stands in for upstream's screen, which this slice does not carry.
+//! Plain right-click (upstream's `PSUGui` use) and `/psu open` open the unit's
+//! menu: its slots shown in a chest-shaped view, a click depositing from or
+//! withdrawing to the cursor one stack at a time against the same component.
+//! `/psu put|list` remain the command path beside the menu.
 //! `notes.md` records how each retired `.hnmod` helper maps onto this file.
 
 pub mod runtime;
 
 use mod_api::{
     self, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component, CraftingGrid,
-    CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, HostSide,
-    HostTransaction, ITEMS, Identifier, ItemKey, ItemPlace, ItemResource, ItemStack,
-    LeftClickBlockEvent, LevelRef, PlayerRef, RegisterCommandsEvent, Registrar,
+    CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host, HostSide,
+    HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart, ItemPlace,
+    ItemResource, ItemStack, LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent,
+    MenuRef, MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar,
     RegistrationContext, RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag,
-    TagsUpdatedEvent, Text,
+    TagsUpdatedEvent, Text, UseItemEvent,
 };
 
 use crate::runtime::{
-    Action, COMPONENT, Contents, Entry, Tier, container_allows_transfer, is_unit, tier_of,
+    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, Tier,
+    container_allows_transfer, is_unit, menu_click_plan, menu_rows, tier_of,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -49,9 +54,10 @@ const KEY_ITEM: &str = "id";
 const KEY_COUNT: &str = "count";
 
 /// The usage text.
-const HELP: [&str; 3] = [
+const HELP: [&str; 4] = [
     "/psu list            the held unit's slots and counts",
     "/psu put <item> [n]  move n (1) plain items from your inventory in",
+    "/psu open            open the held unit's menu",
     "/psu help            this text",
 ];
 
@@ -96,6 +102,11 @@ impl Hooks for Mod {
             .map(|id| (*id, registrar.item_key(id)))
             .collect();
         registrar.register_crafting_recipe_serializer(UPGRADE_KIND, UpgradeKind { keys });
+        // Every tier's plain use opens its menu (upstream `PocketStorageUnit.use`).
+        for tier in crate::runtime::TIERS {
+            let key = registrar.item_key(tier.item);
+            registrar.item_part(key, UnitItem);
+        }
     }
 
     /// The merged tags were (re)published: the upgrade recipes' tag cells ask them at
@@ -148,6 +159,7 @@ impl Hooks for Mod {
         for usage in [
             "psu list",
             "psu put <item:item> [count:integer]",
+            "psu open",
             "psu help",
         ] {
             event.commands.push(Command::new(usage));
@@ -172,12 +184,32 @@ impl Hooks for Mod {
             Action::Help => HELP.iter().map(|line| (*line).to_owned()).collect(),
             Action::List => list_lines(host, player),
             Action::Put { item, count } => vec![put(host, player, &item, count)],
+            Action::Open => {
+                if open_held_menu(host, player) {
+                    Vec::new()
+                } else {
+                    vec!["Hold a Pocket Storage Unit first.".to_owned()]
+                }
+            }
             Action::Unknown => return Flow::Continue,
         };
         for line in lines {
             let _ = player.tell(host, Text::literal(line));
         }
         Flow::Cancel
+    }
+
+    /// A pickup click in a menu: executed against the unit or the inventory
+    /// slot it hit when the menu is one this mod opened (the pin's menus move
+    /// nothing themselves). Other click modes are a recorded gap.
+    fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
+        on_menu_clicked(host, event);
+    }
+
+    /// A menu closed: forget the window if it was the unit's.
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
+        forget_open(event.uuid, event.window);
+        let _ = host;
     }
 }
 
@@ -550,6 +582,7 @@ fn entry_from_tag(tag: &Tag) -> Option<(usize, Entry)> {
 fn action_of(invocation: &CommandInvocation, host: &dyn mod_api::Host) -> Option<Action> {
     match invocation.literals.get(1).map(String::as_str) {
         Some("list") => Some(Action::List),
+        Some("open") => Some(Action::Open),
         Some("help") | None => Some(Action::Help),
         Some("put") => {
             let item = match invocation.argument("item")? {
@@ -586,6 +619,405 @@ fn direction_of(face: [i32; 3]) -> Direction {
         [-1, 0, 0] => Direction::West,
         _ => Direction::East,
     }
+}
+
+/// The unit's menu (`PSUGui`): a chest-shaped view over the held unit's own
+/// slots, opened by its plain use or `/psu open`. The pin's blockless mod-menu
+/// backing (`MenuSlotPlace::HeldItem`) goes through `minecraft:container`
+/// slots capped at the item's stack size, which cannot hold this unit's
+/// 255..1,048,575 counts, so the shipped shape is the proven one the pouch
+/// ports use: `open_menu` shows a snapshot view, `menu_clicked` executes each
+/// click against the authoritative `pocketstorage:contents` component, and
+/// `menu_set_items` refreshes the view. A slot's shown count is capped at the
+/// item's stack size — the engine conversion refuses a larger count
+/// (`StackWriteError::CountExceeded`) — while the title and the component
+/// carry the exact numbers.
+struct OpenMenu {
+    /// The player whose menu it is.
+    uuid: u128,
+    /// The window `open_menu` returned.
+    window: i32,
+    /// The inventory slot (`inventory_slots` numbering) holding the unit.
+    slot: u32,
+}
+
+/// The menus this mod has open, by player and window.
+static OPEN_MENUS: std::sync::Mutex<Vec<OpenMenu>> = std::sync::Mutex::new(Vec::new());
+
+fn record_open(uuid: u128, window: i32, slot: u32) {
+    let mut open = OPEN_MENUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    open.retain(|menu| !(menu.uuid == uuid && menu.window == window));
+    open.push(OpenMenu { uuid, window, slot });
+}
+
+fn forget_open(uuid: u128, window: i32) {
+    let mut open = OPEN_MENUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    open.retain(|menu| !(menu.uuid == uuid && menu.window == window));
+}
+
+fn open_slot(uuid: u128, window: i32) -> Option<u32> {
+    let open = OPEN_MENUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    open.iter()
+        .find(|menu| menu.uuid == uuid && menu.window == window)
+        .map(|menu| menu.slot)
+}
+
+/// The unit item's part: plain use opens its menu (upstream's `use` → `PSUGui`).
+/// Sneaking in air does nothing; sneaking on a block is the deposit gesture,
+/// which `right_click_block` owns.
+struct UnitItem;
+
+#[mod_api::horizon_part]
+impl ItemPart for UnitItem {
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
+        let player = host.player(event.player)?;
+        if player.is_secondary_use_active(&*host).unwrap_or(false) {
+            return None;
+        }
+        let slot = match event.hand {
+            Hand::Off => 40,
+            Hand::Main => u32::try_from(player.selected_slot(&*host)?).ok()?,
+        };
+        open_unit_menu(host, player, slot, event.stack).then_some(InteractionResult::Success)
+    }
+}
+
+/// `/psu open`: the menu of the unit in the main hand.
+fn open_held_menu(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let Some(stack) = hand_unit(host, player) else {
+        return false;
+    };
+    let Some(slot) = player
+        .selected_slot(&*host)
+        .and_then(|selected| u32::try_from(selected).ok())
+    else {
+        return false;
+    };
+    open_unit_menu(host, player, slot, &stack)
+}
+
+/// Opens the unit at inventory `slot` as a chest-rows menu showing its slots,
+/// and records the window so its clicks are executed here.
+fn open_unit_menu(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    slot: u32,
+    stack: &ItemStack,
+) -> bool {
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return false;
+    };
+    let contents = read_contents(stack, tier);
+    let opened = host.open_menu(
+        player.uuid(),
+        menu_rows(tier.slots),
+        Text::literal(contents.menu_title()),
+        menu_items(&*host, &contents),
+        MenuReplace::CloseFirst,
+    );
+    match opened {
+        Ok(Some(window)) => {
+            record_open(player.uuid(), window, slot);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The stacks the menu's slots show: the unit's kinds in slot order, each
+/// count capped at its item's stack size (see the section note above).
+fn menu_items(host: &dyn Host, contents: &Contents) -> Vec<Option<ItemStack>> {
+    contents
+        .menu_view()
+        .iter()
+        .map(|entry| {
+            entry.as_ref().and_then(|entry| {
+                let key = item_key(host, &entry.item)?;
+                let cap = host.max_stack_size(key).unwrap_or(64).max(1);
+                ItemStack::new(key, entry.count.min(cap))
+            })
+        })
+        .collect()
+}
+
+/// Replaces what the open menu shows after a click moved items.
+fn refresh_menu(host: &mut dyn ServerHost, uuid: u128, window: i32, contents: &Contents) {
+    let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+}
+
+/// The stack at inventory `slot` (`inventory_slots` numbering), if any.
+fn unit_at_slot(host: &dyn Host, player: PlayerRef, slot: u32) -> Option<ItemStack> {
+    player
+        .inventory_slots(host)?
+        .into_iter()
+        .find(|(at, _)| *at == slot)
+        .map(|(_, stack)| stack)
+}
+
+/// Writes `contents` into the unit stack at inventory `slot`; `false` when the
+/// game refused the write, so the caller undoes the cursor move it just made.
+fn write_unit_slot(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    slot: u32,
+    stack: &ItemStack,
+    contents: &Contents,
+) -> bool {
+    let mut stack = stack.clone();
+    if contents.is_empty() {
+        stack.remove(&ContentsComponent);
+    } else if stack
+        .set(&ContentsComponent, contents_tag(contents))
+        .is_err()
+    {
+        return false;
+    }
+    player.set_inventory_slot(host, slot, Some(stack)).is_ok()
+}
+
+/// A click in an open menu: a pickup click (mode 0) on one of this mod's menu
+/// windows is executed — against the unit for a menu slot, as vanilla's pickup
+/// between the slot and the cursor for a player slot. Quick-move, drag, swap,
+/// clone and throw clicks move nothing (recorded gap), as do clicks in any
+/// other menu.
+fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+    let Some(slot) = open_slot(event.uuid, event.window) else {
+        return;
+    };
+    if event.mode != 0 || event.slot < 0 {
+        return;
+    }
+    let Some(menu) = host.menu(event.uuid, event.window) else {
+        forget_open(event.uuid, event.window);
+        return;
+    };
+    let Ok(index) = usize::try_from(event.slot) else {
+        return;
+    };
+    let button = if event.button == 1 {
+        MenuButton::Right
+    } else {
+        MenuButton::Left
+    };
+    match menu.slot_backing(&*host, index) {
+        Some(MenuSlotBacking::Native(unit_slot)) => unit_menu_click(
+            host,
+            event.uuid,
+            event.window,
+            menu,
+            slot,
+            unit_slot,
+            button,
+        ),
+        Some(MenuSlotBacking::Player(_)) => player_menu_click(host, menu, index, button),
+        _ => {}
+    }
+}
+
+/// A pickup click on one of the unit's own menu slots: the pure plan decides,
+/// the cursor place and the unit's component carry it out, and a refused unit
+/// write puts the cursor stack back.
+fn unit_menu_click(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    window: i32,
+    menu: MenuRef,
+    inv_slot: u32,
+    unit_slot: usize,
+    button: MenuButton,
+) {
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        forget_open(uuid, window);
+        return;
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return;
+    };
+    let mut contents = read_contents(&stack, tier);
+    let carried = menu.carried(&*host).flatten();
+    let carried_id = carried.as_ref().map(|held| held.item().id(&*host));
+    let cursor = carried
+        .as_ref()
+        .zip(carried_id.as_ref())
+        .map(|(held, id)| CursorStack {
+            item: id,
+            count: held.count(),
+            plain: held.damage() == 0 && held.components().is_none(),
+        });
+    let max_stack = contents
+        .get(unit_slot)
+        .and_then(|entry| item_key(&*host, &entry.item))
+        .and_then(|key| host.max_stack_size(key))
+        .unwrap_or(64);
+    let cursor_place = menu.cursor();
+    match menu_click_plan(&contents, unit_slot, cursor, button, max_stack) {
+        MenuMove::Nothing => {}
+        MenuMove::Withdraw { amount, .. } => {
+            let Some(entry) = contents.get(unit_slot).cloned() else {
+                return;
+            };
+            let Some(key) = item_key(&*host, &entry.item) else {
+                return;
+            };
+            let Some(wanted) = ItemStack::new(key, amount) else {
+                return;
+            };
+            let resource = ItemResource::of(&wanted);
+            let got = host
+                .transaction(|host, tx| {
+                    Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, amount))
+                })
+                .unwrap_or(0);
+            if got == 0 {
+                return;
+            }
+            contents.extract(unit_slot, got);
+            if !write_unit_slot(host, player, inv_slot, &stack, &contents) {
+                let _ = host.transaction(|host, tx| {
+                    Ok::<u32, ()>(cursor_place.extract(host, tx, &resource, got))
+                });
+                contents.insert(&entry.item, got);
+            }
+            refresh_menu(host, uuid, window, &contents);
+        }
+        MenuMove::Deposit { amount, .. } => {
+            let (Some(carried), Some(item_id)) = (carried, carried_id) else {
+                return;
+            };
+            let resource = ItemResource::of(&carried);
+            let got = host
+                .transaction(|host, tx| {
+                    Ok::<u32, ()>(cursor_place.extract(host, tx, &resource, amount))
+                })
+                .unwrap_or(0);
+            if got == 0 {
+                return;
+            }
+            let refused = contents.insert(&item_id, got);
+            let put = got - refused;
+            if refused > 0 {
+                let _ = host.transaction(|host, tx| {
+                    Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, refused))
+                });
+            }
+            if put == 0 {
+                return;
+            }
+            if write_unit_slot(host, player, inv_slot, &stack, &contents) {
+                refresh_menu(host, uuid, window, &contents);
+            } else {
+                let _ = host.transaction(|host, tx| {
+                    Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, put))
+                });
+            }
+        }
+    }
+}
+
+/// A pickup click on a player-inventory slot of the unit's menu: vanilla's
+/// pickup between that slot and the cursor (take all or one, place all or
+/// one, top up, or swap on a left click into a different kind).
+fn player_menu_click(host: &mut dyn ServerHost, menu: MenuRef, index: usize, button: MenuButton) {
+    let slot_place = ItemPlace::MenuSlot { menu, slot: index };
+    let cursor_place = menu.cursor();
+    let carried = menu.carried(&*host).flatten();
+    let held = menu.slot(&*host, index).flatten();
+    match (held, carried) {
+        (Some(stack), None) => {
+            let amount = match button {
+                MenuButton::Left => stack.count(),
+                MenuButton::Right => 1,
+            };
+            let _ = move_stack(host, &slot_place, &cursor_place, amount);
+        }
+        (None, Some(stack)) => {
+            let amount = match button {
+                MenuButton::Left => stack.count(),
+                MenuButton::Right => 1,
+            };
+            let _ = move_stack(host, &cursor_place, &slot_place, amount);
+        }
+        (Some(_), Some(stack)) => {
+            let amount = match button {
+                MenuButton::Left => stack.count(),
+                MenuButton::Right => 1,
+            };
+            if move_stack(host, &cursor_place, &slot_place, amount) == 0
+                && button == MenuButton::Left
+            {
+                swap_places(host, &cursor_place, &slot_place);
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+/// Moves up to `amount` of `from`'s stack to `to` in one transaction; what did
+/// not fit goes back to `from`.
+fn move_stack(host: &mut dyn ServerHost, from: &ItemPlace, to: &ItemPlace, amount: u32) -> u32 {
+    if amount == 0 {
+        return 0;
+    }
+    let Some(resource) = from.resource(host) else {
+        return 0;
+    };
+    host.transaction(|host, tx| {
+        let got = from.extract(host, tx, &resource, amount);
+        if got == 0 {
+            return Ok::<u32, ()>(0);
+        }
+        let went = to.insert(host, tx, &resource, got);
+        if went < got {
+            let _ = from.insert(host, tx, &resource, got - went);
+        }
+        Ok(went)
+    })
+    .unwrap_or(0)
+}
+
+/// Exchanges two places' stacks in one transaction.
+fn swap_places(host: &mut dyn ServerHost, first: &ItemPlace, second: &ItemPlace) {
+    let Some(second_resource) = second.resource(host) else {
+        let _ = move_stack(host, first, second, u32::MAX);
+        return;
+    };
+    let _ = host.transaction(|host, tx| {
+        let from_second = second.extract(host, tx, &second_resource, u32::MAX);
+        let first_resource = first.resource(host);
+        let from_first = first_resource
+            .as_ref()
+            .map_or(0, |resource| first.extract(host, tx, resource, u32::MAX));
+        let mut back = 0;
+        if let Some(resource) = &first_resource {
+            back = second.insert(host, tx, resource, from_first);
+        }
+        let into_first = first.insert(host, tx, &second_resource, from_second);
+        if into_first < from_second {
+            let _ = second.insert(host, tx, &second_resource, from_second - into_first);
+        }
+        if back < from_first
+            && let Some(resource) = &first_resource
+        {
+            let _ = first.insert(host, tx, resource, from_first - back);
+        }
+        Ok::<(), ()>(())
+    });
 }
 
 /// The upgrade family: the three `pocketstorage:upgrade` recipes, registered as a

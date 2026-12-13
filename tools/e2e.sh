@@ -36,20 +36,28 @@
 #     craft in a crafting table, each upgrade keeping the unit's contents, and a
 #     tier-2 unit in the tier-2 pattern makes nothing.
 #
+#  K  the unit's menu (plain use / `/psu open`): opens as a container screen
+#     whose title names the exact totals and whose slots show the unit's kinds
+#     (a count past the item's stack size shows capped at that size), a click
+#     withdraws one stack to the cursor and a click deposits the cursor stack
+#     back, both exact in the unit's component and the inventory.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
-# so the upgrade family has its own counterfactual.
+# so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
+# withdraw-count assertion (it must FAIL too), so the menu family has its own.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
 
 CONTROL=${CONTROL:-0}
 SELFTEST=${SELFTEST:-0}
+MENU_SELFTEST=${MENU_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
 PORT=$CLONE/ports/pocketstorage
-PIN_BIN=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+PIN_BIN=$CLONE/ports/_shared/bin/horizon-11cd443
 CTL=${CTL:-}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
@@ -80,8 +88,8 @@ rm -f "$SOCK"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; exit 1; }
-on_error() { echo "FAIL: line $1: '$2' exited $?" >&2; ctl logs --lines 40 >&2 || true; }
+fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+on_error() { echo "FAIL: line $1: '$2' exited $?" >&2; ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2'" >&2; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
@@ -362,6 +370,91 @@ case "$LINE" in
 esac
 echo "  the chest still holds its 16 dirt: $(container_count "$CHEST_X" 101 0 minecraft:dirt)"
 
+echo "== K: the unit's menu opens, shows its contents, and moves one stack each way =="
+# State carried in from H: the held tier-1 unit holds 255 diamonds and 10
+# cobblestone. The menu is the engine chest screen: its title carries the
+# exact totals, its first slots the kinds (the diamond count shows capped at
+# the 64 stack size — the engine refuses a larger slot count — while the unit's
+# own component keeps 255). Clicks move one stack at a time between the menu,
+# the cursor and the unit.
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+INV_BEFORE=$(ctl inventory | jq -r '.counts["minecraft:diamond"] // 0')
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+echo "  menu screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU")"
+jq -e '.screen == "container"' <<<"$MENU" >/dev/null \
+    || fail "/psu open did not open a container menu: $(jq -c '{screen, container}' <<<"$MENU")"
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+[ "$TITLE" = "$UNIT: 2 of $SLOTS kinds, 265 items" ] \
+    || fail "the menu title is '$TITLE', expected '$UNIT: 2 of $SLOTS kinds, 265 items'"
+MENU_DIAMOND=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond") | .count] | first // 0' <<<"$MENU")
+MENU_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .count] | first // 0' <<<"$MENU")
+[ "$MENU_DIAMOND" = 64 ] || fail "the menu shows $MENU_DIAMOND diamonds, expected the 64-capped view of 255"
+[ "$MENU_COBBLE" = 10 ] || fail "the menu shows $MENU_COBBLE cobblestone, expected 10"
+DSLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond") | .slot] | first // empty' <<<"$MENU")
+[ -n "$DSLOT" ] || fail "no diamond slot in the unit menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU")"
+SHOT=${PSU_MENU_PNG:-/tmp/opencode/pocketstorage-menu.png}
+ctl screenshot "$SHOT" >/dev/null 2>&1 || echo "  (the menu screenshot did not run)"
+echo "  menu screenshot: $SHOT"
+echo "== K withdraw: click the diamond slot takes one stack onto the cursor =="
+ctl click-slot "$DSLOT" >/dev/null
+ctl wait 8 >/dev/null
+MENU2=$(ctl screen)
+echo "  after the withdraw click: $(jq -c '{rows: [.slots[]? | select((.slot >= 300 and ((.item // "") != "")) or (.item == "minecraft:diamond" and .slot < 0)) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU2")"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+read_unit
+if [ "$MENU_SELFTEST" = 1 ]; then
+    echo "(menu-selftest: asserting the unit still holds 255 diamonds)"
+    [ "$S0_COUNT" = 255 ] || fail "menu-selftest: the unit holds ${S0_COUNT:-nothing} diamonds after the menu withdraw, the flipped expectation fails as it must"
+fi
+[ "$S0_COUNT" = 191 ] || fail "after the menu withdraw the unit holds ${S0_COUNT:-nothing} diamonds, expected 191 (255 - 64)"
+INV_AFTER_WITHDRAW=$(ctl inventory | jq -r '.counts["minecraft:diamond"] // 0')
+[ "$INV_AFTER_WITHDRAW" = $((INV_BEFORE + 64)) ] \
+    || fail "the inventory holds $INV_AFTER_WITHDRAW diamonds after the withdraw and close, expected $((INV_BEFORE + 64))"
+echo "  the unit holds 191 diamonds and the inventory gained the withdrawn 64"
+echo "== K deposit: pick a diamond stack up from the inventory and click it back in =="
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+DSLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond") | .slot] | first // empty' <<<"$MENU")
+[ -n "$DSLOT" ] || fail "the reopened menu has no diamond slot: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+PSLOT=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:diamond" and .count == 64) | .slot] | first // empty' <<<"$MENU")
+[ -n "$PSLOT" ] || fail "no 64-diamond stack in the menu's player inventory: $(jq -c '[.slots[]? | select(.slot < 300 and .item != null)]' <<<"$MENU")"
+ctl click-slot "$PSLOT" >/dev/null
+ctl wait 8 >/dev/null
+ctl click-slot "$DSLOT" >/dev/null
+ctl wait 8 >/dev/null
+MENU3=$(ctl screen)
+echo "  after the deposit click: $(jq -c '{screen, rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU3")"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+read_unit
+[ "$HELD" = "$UNIT" ] || fail "after the menu deposit the held item is '$HELD'"
+[ "$S0_COUNT" = 255 ] || fail "after the menu deposit the unit holds ${S0_COUNT:-nothing} diamonds, expected 255 (191 + 64)"
+INV_AFTER_DEPOSIT=$(ctl inventory | jq -r '.counts["minecraft:diamond"] // 0')
+[ "$INV_AFTER_DEPOSIT" = "$INV_BEFORE" ] \
+    || fail "the inventory holds $INV_AFTER_DEPOSIT diamonds after the deposit round trip, expected $INV_BEFORE"
+expect_unit "$CAPACITY" 10 2
+echo "== K use: plain right-click in air opens the same menu =="
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+ctl use-item >/dev/null
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+echo "  use-item menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+jq -e '.screen == "container"' <<<"$MENU" >/dev/null \
+    || fail "plain use of the unit did not open its menu: $(jq -c '{screen, container}' <<<"$MENU")"
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+[ "$TITLE" = "$UNIT: 2 of $SLOTS kinds, 265 items" ] || fail "the use-opened menu title is '$TITLE'"
+ctl close >/dev/null
+ctl wait 6 >/dev/null
+echo "menu PASS: title and slots exact, one stack withdrawn (255 -> 191) and deposited back (191 -> 255) through menu clicks, inventory exact at both ends"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -421,4 +514,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing"

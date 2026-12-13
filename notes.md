@@ -625,3 +625,140 @@ jar's shaped 3×3 patterns, each producing the next tier while carrying the prev
 The tier-1 recipe is now exercised in game, and the three upgrades are crafted in a table with
 their ingredients consumed and the unit's 30 diamonds preserved across 1→2→3→4; a unit of the
 wrong tier in a pattern makes nothing."*
+
+## Recut to pin 11cd443 + the PSUGui menu (2026-12-13)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.6**,
+`pocketstorage.hmod` **47,689 B** `ae5ccf783038a9363f03d3b71ea0450423e357dd6bb9cb7adeae61aae249df34`,
+33 entries (was 0.2.5, 40,212 B, `4c9e6b33…a0971` at retired `0a875da`).
+
+### Repin gate (first, logged in `evidence/pocketstorage/repin-gate-census.txt`)
+
+- Slot status first: 5/5 running, no pocketstorage lease or waiter — nothing to adopt, nothing duplicated.
+- `dispatch-gate.py`: MIT ok, OURS on main → Update only. `licence-gate.py`: MIT dispatchable.
+  `precheck-mod.py` exit 3 = continuation slice (expected). Jar re-cited: `META-INF/neoforge.mods.toml`
+  `license="MIT"`, jar SHA-256 `4c6e0522…c8303` — rank 0.
+- Census `0a875da` → `11cd443`: strictly additive (hooks 749→819, handles 1795→1930, types
+  1656→1834, traits 219→231, functions 63→68); `package_format` 6, `content_api` "0.2", mixins
+  rev+patch and toolchain 1.99.1 unchanged. Every symbol `src/lib.rs` used is present at both pins.
+  `repin-port.sh --bump none --apply` restaged `.horizon/sdk` (log `repin-11cd443/repin-apply.log`).
+
+### Menu gate, per part
+
+| Part | Verdict |
+|---|---|
+| `PlayerRef::open_mod_menu` | present, signature unchanged — but see HeldItem below |
+| `MenuSlotPlace::HeldItem` backing | **blocked(MenuSlotPlace::HeldItem capacity 99)**: its handler is the game's `ITEM_ITEMS` over `minecraft:container` slots, "no slot past its limit (99, or the item's own when less)". A unit slot holds 255..1,048,575 in `pocketstorage:contents`; that cannot ride a container stack |
+| `MenuPart::menu_screen` (client) | present; the blockless route needs a content menu type + client screen (rftoolsstorage measured a server-only window at `0a875da`). Not shipped |
+| `ServerHost::open_menu` + `menu_clicked` + `menu_set_items` | **shipped**: chest-rows view, clicks executed by the mod (the enderstorage-pouch shape, proven at this pin) |
+| `ItemPart::use_item` | shipped as the plain-use opener (upstream's `use` → `PSUGui`) |
+| tier-4 slots 54..63 in the view | **blocked(menu paging beyond 6 chest rows)**: rows cap at 6 (54 slots); slots 54–63 are reachable by `/psu` only |
+| pickup absorption (`item_picked_up*`) | gated **open** at both pins, **not implemented this slice** (brief: no scope creep past the screen minimum) — next slice |
+| GUI textures | **0 jar-derived bytes**: the jar's `textures/gui/{psugui,oldpsugui,buttons}.png` are not carried; the shipped screen is the engine chest screen, so no regeneration ruling is needed |
+
+### What it adds
+
+- **Plain right-click opens the menu** (`UnitItem` ItemPart on `psu_1..4`; sneaking in air does
+  nothing — sneaking on a block stays the deposit gesture), and **`/psu open`** (upstream's own
+  command) opens the held unit. `/psu list|put|help` stay.
+- **The view**: `rows = ceil(slots/9)` capped at 6; the title is the exact readout
+  (`pocketstorage:psu_1: 2 of 8 kinds, 265 items`); slots show the unit's kinds in order. A shown
+  count is capped at the item's stack size — the engine conversion refuses a larger count
+  (`StackWriteError::CountExceeded`, measured in the pin's `api_values` tests) — while the title
+  and the component carry the exact numbers. Recorded deviation.
+- **Clicks** (pickup mode only): on a unit slot, the pure `menu_click_plan` decides — empty cursor
+  withdraws one stack at most (upstream's extract cap; right-click one), a plain cursor stack
+  deposits what the slot has room for (matching slot, or an empty slot's capacity), anything else
+  moves nothing; the unit's component is written and the view refreshed with `menu_set_items`
+  (the title refreshes on the next open — recorded). On a player slot, vanilla pickup against the
+  cursor is executed. Quick-move/drag/swap/clone/throw clicks move nothing (gap).
+- The window registry (`OPEN_MENUS`) binds `(player, window) → inventory slot of the unit`;
+  `menu_closed` forgets it. A refused unit write puts the cursor stack back.
+
+### TDD (red first)
+
+`repin-11cd443/sdk-menu-test-red.log`: with the slice's tests written and no menu types yet,
+`cargo test` failed to compile (47 errors: `menu_click_plan`, `MenuMove`, `menu_title`…),
+`EXIT:101`. The `/psu open` parse test was likewise red first (no `Action::Open`, `EXIT:101`).
+Green after: **34 passed** (29 carried + 5 menu: rows, view projection, withdraw cap, deposit
+rules, title), plus the parse assertion inside the command test.
+
+### Ladder (`repin-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test.log` — 34 passed, `EXIT:0` |
+| fmt + clippy | `cargo fmt -p pocketstorage -- --check` clean; clippy `-D warnings` `EXIT:0`, 0 warnings |
+| build ×2 | byte-identical, `ae5ccf78…df34` both (`cmp` clean) |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 47,689 B, `EXIT:0` |
+| fits | `11cd443  made for`, `EXIT:0` — **scoped-local**: forwarded fits failed twice on the remote runner (`FITS_EXIT:2`, SDK signature fetch, in `sdk-check-fits.log`) |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | `launcher-build.log` — `native-11cd443-0d5149b0e37b built`, `Compiling pocketstorage (1 of 1)` |
+
+The forwarded `cargo horizon-mod build` also failed once before the restage (SDK signature
+fetch against the stale `.horizon/sdk`); after `repin-port.sh --apply` restaged it, forwarded
+builds are green. Launcher build and the e2e legs are scoped-local (`BUILD_LOCAL=1`): the leg
+launches `--offscreen` (a crafting-table/menu leg; the far box has no renderer), so its game
+must be built where it runs.
+
+### In game (fresh logs at 11cd443; canonical logs untouched)
+
+`pocketstorage/repin-11cd443/e2e-default.log` (also
+`pocketstorage-e2e/e2e-launcher-11cd443.log`): **PASS + EXIT:0**, phases A–H, K, I, J in one run.
+Phase K verbatim:
+
+```
+menu screen: {"screen":"container","title":["pocketstorage:psu_1: 2 of 8 kinds, 265 items"],"rows":[{"slot":300,"item":"minecraft:diamond","count":64},{"slot":301,"item":"minecraft:cobblestone","count":10}]}
+after the withdraw click: {... "carried":{"count":64,"item":"minecraft:diamond"}}
+the unit holds 191 diamonds and the inventory gained the withdrawn 64
+after the deposit click: {...}
+unit: 2 kinds, 265 items (diamonds 255, cobblestone 10)
+use-item menu: {"screen":"container","title":["pocketstorage:psu_1: 2 of 8 kinds, 265 items"]}
+menu PASS: title and slots exact, one stack withdrawn (255 -> 191) and deposited back (191 -> 255) through menu clicks, inventory exact at both ends
+```
+
+Vision: `repin-11cd443/menu-screen.png` (read back after the run) shows the chest screen titled
+`pocketstorage:psu_1: 2 of 8 kinds, 265 items`, a diamond stack showing 64 in slot 300 and
+cobblestone showing 10 in slot 301, the player inventory below — agreeing with the parsed
+screen JSON above.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, I, J) |
+| menu counterfactual | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K (asserts 255, unit holds 191) |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control-11cd443.log` (unmodded game) | FAIL + `EXIT:1` at A (id unknown) |
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| the screen / menu (`PSUGui`) | **tested** — phase K: opens by `/psu open` and by plain use, title/kinds exact, withdraw 255→191 and deposit 191→255 through clicks, inventory exact both ends; screenshot read back |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99); shown counts capped at the item stack size (CountExceeded), exact counts in title + component |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) |
+| non-pickup menu clicks (quick-move/drag/swap/clone/throw) | not ported — gap |
+| pickup absorption + voiding | not ported — gated open (`item_picked_up*` present), next slice |
+| everything else (tiers, recipes, gestures, lock, drop/relaunch) | tested — phases A–J in the same run, unchanged from slice 2 |
+
+**Changelog for the resubmission** (verbatim): *"0.2.6 re-cuts the package to Horizon `11cd443`
+(mixins unchanged) and carries the unit's screen: plain right-click or `/psu open` opens the
+unit's menu — its kinds shown in slot order under a title with the exact totals, a click takes
+one stack out or puts the cursor stack in (one stack per click, as upstream's extract cap), with
+`/psu list|put` beside it. Shown counts cap at the item's stack size (the title and the unit
+keep the exact numbers); tier-4 slots past the sixth row and non-pickup clicks are not yet
+carried. All slice-2 behaviour (tiers, upgrades, gestures, locked containers) is re-proven in
+game at the new pin."*
+
+## Next slice
+
+Pickup absorption, the gated-open gap this slice deliberately did not touch: `item_picked_up*`
+is present at `11cd443` (census), and upstream absorbs a ground stack into a matching held-unit
+slot, **voiding the excess**. In-game assertion: hold a unit with a diamond slot at 250/255 with
+room in no other new kind, drop 64 diamonds on the player in the End arena, and assert the unit
+reads 255, the ground entity is gone, and exactly 59 were voided (255 − 250 = 5 absorbed of 64);
+the counterfactual is a kind the unit does not hold, which stays on the ground untouched. It fits
+the machines tier (the unit's own insert rule on a pickup event) and needs no menu work.
