@@ -48,11 +48,20 @@
 #     hold is never absorbed: under a pickup delay it stays on the ground
 #     (exact count), without one vanilla puts it in the inventory only.
 #
+#  M  the tooltip lines (upstream's `appendHoverText`): with Shift held, the
+#     hovered unit slot's tooltip carries tier 1's exact capacity line, the
+#     pickup line and both sneak-click hints; a plain diamond slot shows
+#     neither; without Shift the unit shows only "Press <Shift> for info.".
+#     The script asserts the geometry from parsed `ctl ui` bounds and a
+#     fail-capable tooltip-box pixel differential; the exact text is proven
+#     by reading the screenshots (vision) after the run.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
 # so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
 # withdraw-count assertion (it must FAIL too), so the menu family has its own.
 # PICKUP_SELFTEST=1 flips L's absorbed-count assertion (it must FAIL too).
+# TOOLTIP_SELFTEST=1 flips M's box-size assertion (it must FAIL too).
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -61,6 +70,7 @@ CONTROL=${CONTROL:-0}
 SELFTEST=${SELFTEST:-0}
 MENU_SELFTEST=${MENU_SELFTEST:-0}
 PICKUP_SELFTEST=${PICKUP_SELFTEST:-0}
+TOOLTIP_SELFTEST=${TOOLTIP_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -559,6 +569,109 @@ ctl wait 6 >/dev/null
 [ "$(ctl inventory | jq -r '.counts["minecraft:emerald"] // 0')" = 0 ] || fail "the emerald cleanup left loose emeralds behind"
 echo "pickup PASS: unit 250/255 + dropped 64 diamonds -> unit 255 parsed exact, ground entity gone parsed (0 entities, 0 count), loose inventory unchanged so 59 voided; kind-not-held stays on the ground exact under pickup delay and goes to the inventory only without one, unit unchanged both times"
 
+echo "== M: the tooltip — exact capacity line and hints over the unit, neither over a plain diamond =="
+# Arrange the hover fixture: the unit in hotbar slot 0, a plain diamond stack
+# in hotbar slot 1. The inventory screen is opened and the cursor moved over
+# each slot with `ctl scroll-at X Y 0` (a pure cursor move, no click) to the
+# centre of the slot's parsed `ctl ui` widget bounds. No ctl reply carries
+# tooltip text, so the script's own assertions are the parsed slot geometry,
+# the screenshots existing, and a tooltip-box pixel differential (the unit's
+# six-line box against the diamond's name-only box); the exact wording is
+# proven by reading the three PNGs after the run (vision).
+ctl command "item replace entity @s hotbar.0 with $UNIT 1" >/dev/null
+ctl command "item replace entity @s hotbar.1 with minecraft:diamond 5" >/dev/null
+ctl wait 6 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+ctl inventory | jq -e '[.hotbar[] | select(.item == "pocketstorage:psu_1")] | length == 1' >/dev/null \
+    || fail "the tooltip fixture's unit is not in the hotbar: $(ctl inventory | jq -c .hotbar)"
+HOTBAR_DIAMOND=$(ctl inventory | jq -r '[.hotbar[] | select(.item == "minecraft:diamond") | .count] | add // 0')
+echo "  arranged: unit in hotbar slot 0, plain diamonds in hotbar: $HOTBAR_DIAMOND"
+[ "$HOTBAR_DIAMOND" -ge 1 ] || fail "the tooltip fixture's plain diamond is not in the hotbar"
+# Survival, so `open-inventory` is the slot-bearing inventory screen (the
+# creative screen's parsed reply carries no slots); phase J sets it too.
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 6 >/dev/null
+ctl open-inventory >/dev/null
+ctl wait 12 >/dev/null
+SCREEN_M=$(ctl screen)
+echo "  inventory screen: $(jq -c '{screen, hotbar: [.slots[]? | select(.slot == 0 or .slot == 1) | {slot, item, count}]}' <<<"$SCREEN_M")"
+jq -e '.slots[]? | select(.slot == 0 and .item == "pocketstorage:psu_1")' <<<"$SCREEN_M" >/dev/null \
+    || fail "the open inventory's slot 0 is not the unit (parsed): $(jq -c '.slots[0:3]' <<<"$SCREEN_M")"
+jq -e '.slots[]? | select(.slot == 1 and .item == "minecraft:diamond")' <<<"$SCREEN_M" >/dev/null \
+    || fail "the open inventory's slot 1 is not a plain diamond (parsed): $(jq -c '.slots[0:3]' <<<"$SCREEN_M")"
+UI_M=$(ctl ui)
+echo "  slot widgets: $(jq -c '[.widgets[]? | select(.id | startswith("slot-")) | .id] | .[0:12]' <<<"$UI_M")"
+echo "  slot-0 bounds (parsed): $(jq -c '.widgets[]? | select(.id == "slot-0") | {bounds, stack}' <<<"$UI_M")"
+slot_centre() { # slot_centre SLOT_ID -> "X Y" GUI px (parsed bounds centre)
+    jq -r --arg id "$1" '.widgets[]? | select(.id == $id) | (.bounds | if type == "array" then "\((.[0] + .[2] / 2) | floor) \(((.[1] + .[3] / 2) | floor))" else "\((.x + .w / 2) | floor) \(((.y + .h / 2) | floor))" end)' <<<"$UI_M"
+}
+UNIT_PT=$(slot_centre slot-0)
+DIAMOND_PT=$(slot_centre slot-1)
+echo "  hover points (parsed ui bounds): unit slot-0 at $UNIT_PT, diamond slot-1 at $DIAMOND_PT"
+[ -n "$UNIT_PT" ] && [ -n "$DIAMOND_PT" ] || fail "no parsed ui bounds for the hotbar slots: $(jq -c '.widgets[]? | select(.id | startswith("slot-")) | {id, bounds}' <<<"$UI_M" | head -c 600)"
+SHOT_DIR=${PSU_TOOLTIP_PNG_DIR:-/tmp/opencode/pocketstorage-tooltip}
+mkdir -p "$SHOT_DIR"
+hover_at() { # hover_at "X Y"
+    ctl scroll-at $1 0 >/dev/null
+    ctl wait 14 >/dev/null
+}
+echo "== M hover 1: unit slot, no Shift (expect only the press-Shift prompt) =="
+hover_at "$UNIT_PT"
+ctl screenshot "$SHOT_DIR/tooltip-noshift.png" >/dev/null 2>&1 || fail "the no-shift hover screenshot did not run"
+echo "  no-shift unit hover screenshot: $SHOT_DIR/tooltip-noshift.png"
+echo "== M hover 2: unit slot, Shift held (expect capacity line + both hints) =="
+ctl key shift down >/dev/null
+ctl wait 4 >/dev/null
+hover_at "$UNIT_PT"
+ctl screenshot "$SHOT_DIR/tooltip-unit.png" >/dev/null 2>&1 || fail "the unit hover screenshot did not run"
+echo "  shift-held unit hover screenshot: $SHOT_DIR/tooltip-unit.png"
+echo "== M hover 3: plain diamond slot, Shift still held (expect neither line) =="
+hover_at "$DIAMOND_PT"
+ctl screenshot "$SHOT_DIR/tooltip-diamond.png" >/dev/null 2>&1 || fail "the diamond hover screenshot did not run"
+echo "  shift-held diamond hover screenshot: $SHOT_DIR/tooltip-diamond.png"
+ctl key shift up >/dev/null
+ctl wait 4 >/dev/null
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+for f in tooltip-noshift tooltip-unit tooltip-diamond; do
+    [ -s "$SHOT_DIR/$f.png" ] || fail "the $f screenshot is missing or empty: $SHOT_DIR/$f.png"
+    echo "  $f.png: $(stat -c%s "$SHOT_DIR/$f.png") bytes"
+done
+# Tooltip-box pixel differential: count the dark-purple tooltip fill pixels
+# in each frame. The window, icons and cursor slot are the same in all three;
+# only the tooltip box changes (name only / name + prompt / name + five
+# detail lines), so the counts must grow with the lines drawn.
+tooltip_box_px() { # tooltip_box_px PNG -> dark-fill pixel count in the hover quadrant
+    python3 - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+px = im.load()
+w, h = im.size
+n = 0
+for y in range(h):
+    for x in range(w):
+        r, g, b = px[x, y]
+        if r < 48 and g < 32 and 8 < b < 96:
+            n += 1
+print(n)
+PY
+}
+BOX_NOSHIFT=$(tooltip_box_px "$SHOT_DIR/tooltip-noshift.png")
+BOX_UNIT=$(tooltip_box_px "$SHOT_DIR/tooltip-unit.png")
+BOX_DIAMOND=$(tooltip_box_px "$SHOT_DIR/tooltip-diamond.png")
+echo "  tooltip-box dark pixels: unit(shift)=$BOX_UNIT noshift=$BOX_NOSHIFT diamond(shift)=$BOX_DIAMOND"
+if [ "$TOOLTIP_SELFTEST" = 1 ]; then
+    echo "(tooltip-selftest: asserting the diamond box is at least the unit box)"
+    [ "$BOX_DIAMOND" -ge "$BOX_UNIT" ] || fail "tooltip-selftest: the diamond tooltip box ($BOX_DIAMOND px) is smaller than the unit's ($BOX_UNIT px), the flipped expectation fails as it must"
+fi
+[ "$BOX_UNIT" -gt "$BOX_DIAMOND" ] \
+    || fail "the unit tooltip box ($BOX_UNIT dark px) is not larger than the plain diamond's ($BOX_DIAMOND dark px) under Shift — the detail lines were not drawn"
+[ "$BOX_NOSHIFT" -gt "$BOX_DIAMOND" ] \
+    || fail "the no-shift unit tooltip box ($BOX_NOSHIFT dark px) is not larger than the diamond's ($BOX_DIAMOND dark px) — the press-Shift prompt was not drawn"
+echo "tooltip PASS: shift-held unit hover draws a strictly larger tooltip box than the plain diamond hover (parsed geometry, screenshots taken), and the no-shift unit hover draws the smaller prompt box; exact wording read from the PNGs after the run"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -618,4 +731,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it)"

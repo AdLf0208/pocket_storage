@@ -63,6 +63,33 @@ pub fn tier_of(item: &str) -> Option<Tier> {
     TIERS.iter().copied().find(|tier| tier.item == item)
 }
 
+/// The lines a unit's tooltip adds, as upstream's `appendHoverText` does
+/// (PocketStorageUnit.java:63-87) with the jar's lang text. With Shift down:
+/// the tier's capacity line, the pickup-absorption line, and the deposit and
+/// withdraw hints. Without Shift, only the prompt to press it. A non-unit
+/// adds no lines. The advanced-tooltip UUID line has no state here — a unit
+/// carries its `pocketstorage:contents` only, never a UUID — so it is not
+/// part of these lines.
+#[must_use]
+pub fn tooltip_lines(item: &str, shift_down: bool) -> Vec<String> {
+    let Some(tier) = tier_of(item) else {
+        return Vec::new();
+    };
+    if !shift_down {
+        return vec!["Press <Shift> for info.".to_owned()];
+    }
+    vec![
+        format!(
+            "Holds {} different items, up to {} of each.",
+            tier.slots, tier.capacity
+        ),
+        "Automatically absorbs like items".to_owned(),
+        "on pickup, voids excess.".to_owned(),
+        "Sneak right-click a chest to deposit contents.".to_owned(),
+        "Sneak left-click a chest to withdraw matching contents.".to_owned(),
+    ]
+}
+
 /// Whether an item id is one of the mod's storage units.
 #[must_use]
 /// Whether a deposit or withdraw may touch a container. The unit's transfers go through the
@@ -1454,6 +1481,50 @@ mod tests {
             Contents::new(TIER2).menu_title(),
             "pocketstorage:psu_2: 0 of 16 kinds, 0 items"
         );
+    }
+
+    #[test]
+    fn a_tooltip_with_shift_down_names_the_tiers_capacity_and_both_gestures() {
+        // Upstream's `appendHoverText` shift branch (PocketStorageUnit.java:67-74)
+        // with the jar's lang text: the capacity line for the held tier, the
+        // pickup-absorption line split over info2/info3, and the two hints.
+        assert_eq!(
+            tooltip_lines("pocketstorage:psu_1", true),
+            vec![
+                "Holds 8 different items, up to 255 of each.".to_owned(),
+                "Automatically absorbs like items".to_owned(),
+                "on pickup, voids excess.".to_owned(),
+                "Sneak right-click a chest to deposit contents.".to_owned(),
+                "Sneak left-click a chest to withdraw matching contents.".to_owned(),
+            ]
+        );
+        assert_eq!(
+            tooltip_lines("pocketstorage:psu_4", true)[0],
+            "Holds 64 different items, up to 1048575 of each."
+        );
+        assert_eq!(
+            tooltip_lines("pocketstorage:psu_2", true)[0],
+            "Holds 16 different items, up to 4095 of each."
+        );
+        assert_eq!(
+            tooltip_lines("pocketstorage:psu_3", true)[0],
+            "Holds 32 different items, up to 65535 of each."
+        );
+    }
+
+    #[test]
+    fn a_tooltip_without_shift_asks_for_shift_and_nothing_more() {
+        assert_eq!(
+            tooltip_lines("pocketstorage:psu_1", false),
+            vec!["Press <Shift> for info.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_tooltip_for_anything_else_adds_no_lines() {
+        assert!(tooltip_lines("minecraft:diamond", true).is_empty());
+        assert!(tooltip_lines("minecraft:diamond", false).is_empty());
+        assert!(tooltip_lines("pocketstorage:psu_5", true).is_empty());
     }
 
     #[test]

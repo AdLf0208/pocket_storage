@@ -21,19 +21,19 @@
 pub mod runtime;
 
 use mod_api::{
-    self, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component, CraftingGrid,
-    CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host, HostSide,
-    HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart,
+    self, ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
+    CraftingGrid, CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host,
+    HostSide, HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart,
     ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ItemPlace, ItemResource, ItemStack,
     LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace,
     MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RegistrationContext,
     RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag, TagsUpdatedEvent, Text,
-    UseItemEvent,
+    TooltipEvent, UseItemEvent,
 };
 
 use crate::runtime::{
     Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
-    container_allows_transfer, is_unit, menu_click_plan, menu_rows, tier_of,
+    container_allows_transfer, is_unit, menu_click_plan, menu_rows, tier_of, tooltip_lines,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -852,8 +852,26 @@ fn reinsert_loose(host: &mut dyn ServerHost, player: PlayerRef, id: &str, record
 /// which `right_click_block` owns.
 struct UnitItem;
 
+/// The GLFW Shift bit in `ClientHost::modifiers` (the same encoding
+/// `betteradvancedtooltips` reads at this pin to gate its shift branch).
+const SHIFT_BIT: u32 = 1;
+/// The tooltip lines' colour, packed rgba: upstream's gray.
+const TOOLTIP_GRAY: u32 = 0xFFAA_AAAA;
+
 #[mod_api::horizon_part]
 impl ItemPart for UnitItem {
+    /// The unit's own tooltip lines (upstream's `appendHoverText`): detailed
+    /// lines while Shift is down, the press-Shift prompt otherwise. The
+    /// `TooltipEvent` carries no flag of its own, so Shift is read from the
+    /// client host's live modifiers, as the game reads `Screen.hasShiftDown`.
+    fn tooltip(&self, host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+        let shift_down = host.modifiers().bits & SHIFT_BIT != 0;
+        let item = event.stack.item().id(host);
+        for line in tooltip_lines(&item, shift_down) {
+            event.lines.push((Text::literal(line), TOOLTIP_GRAY));
+        }
+    }
+
     fn use_item(
         &self,
         host: HostSide<'_>,

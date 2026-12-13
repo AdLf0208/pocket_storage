@@ -1,6 +1,6 @@
 id = "pocketstorage"
 name = "Pocket Storage"
-version = "0.2.7"
+version = "0.2.8"
 description = """A port of Pocket Storage for Horizon: a tiered item that carries its own
 inventory. Tier 1 holds 8 kinds of item with up to 255 of each (tiers 2-4 are 16 x 4095,
 32 x 65535 and 64 x 1048575). Sneak + right-click a container deposits all but one of each
@@ -8,7 +8,8 @@ held kind; sneak + left-click withdraws the kinds the unit already holds. The co
 the stack's own pocketstorage:contents component, so a saved, thrown or picked-up unit keeps
 everything. Right-click the unit (or /psu open) for its menu: the slots shown,
 one stack at a time in and out by clicking; /psu list|put|help remain. Picking up an item the
-unit already holds puts it straight into that slot, voiding any excess."""
+unit already holds puts it straight into that slot, voiding any excess. Holding Shift over a
+unit shows its capacity line and both sneak-click hints."""
 authors = ["Flanks255", "AdLf0208"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's

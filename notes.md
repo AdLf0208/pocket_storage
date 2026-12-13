@@ -878,18 +878,132 @@ absorption down, as upstream's listener does. All earlier behaviour (tiers,
 upgrades, gestures, locked containers, menu) is re-proven in game at pin
 11cd443."*
 
+## Tooltip lines (2026-12-13)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.8**,
+`pocketstorage.hmod` **52,652 B**
+`962223f3c7046c55798eb4775034e96bb0226252b64fdd8b03ebc854146a9b19`, 33 entries
+(was 0.2.7, 50,982 B, `0853c7c7…432a`). Held, not published by this slice
+(0.2.7 was just published as PR #2074; the orchestrator appends via the publisher).
+
+### Gate first, per part (`evidence/pocketstorage/tooltip-11cd443/gate-tooltip.txt`)
+
+Slot status first: 4/5 running, no pocketstorage lease or waiter — nothing to adopt.
+
+Upstream (`PocketStorageUnit.java:63-87` @7257f80, clone re-read for this gate):
+`appendHoverText` is **shift-gated** — with Shift down it adds the capacity line
+(`Holds %s different items, up to %s of each.`), `info2`/`info3` (the pickup line
+split in two), and the deposit/withdraw hints; without Shift only
+`Press <Shift> for info.`; with advanced tooltips (F3+H) and a UUID on the stack,
+`ID: <first 8 chars>`. Jar lang exact text is cited in the gate log.
+
+| Part | Verdict |
+|---|---|
+| capacity + hints + pickup lines, shift-gated | **shipped** — `ItemPart::tooltip` present; `TooltipEvent { stack, lines }` carries no flag, but the same `ClientHost` exposes `modifiers()` (SHIFT bit, the betteradvancedtooltips pattern at this pin), so the gating is faithful |
+| advanced `ID:` UUID line | **not carried**: the port stores no unit UUID (only `pocketstorage:contents`), and `TooltipEvent` has no `advanced` flag (the global `item_tooltip` does, but has no state to show). Recorded as not-carried state, not retried |
+| ctl hover | no tooltip-text command exists; hover is `scroll-at X Y 0` (pure cursor move) to the centre of the slot's parsed `ctl ui` bounds, `key shift down/up` held around it, `screenshot` under `--offscreen` |
+
+### What it adds
+
+- **`runtime::tooltip_lines(item, shift_down)`**: no lines for a non-unit; the
+  `Press <Shift> for info.` prompt without Shift; with Shift, the tier's exact
+  capacity line (`Holds 8 different items, up to 255 of each.` at tier 1), the
+  two pickup lines, and both sneak-click hints, for all four tiers.
+- **`UnitItem::tooltip`** (`src/lib.rs`): Shift read from `host.modifiers()`
+  each frame the tooltip shows; lines pushed in upstream's gray.
+
+### TDD (red first)
+
+`tooltip-11cd443/sdk-tooltip-test-red.log`: the three tooltip tests written
+before the rule existed — `cargo test` failed to compile (8 errors:
+`tooltip_lines` not found), `EXIT:101`. Green after: **41 passed** (38 carried
++ 3 tooltip), `sdk-test-final.log`.
+
+### Ladder (`tooltip-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test-final.log` — 41 passed, `EXIT:0` |
+| fmt | forwarded `cargo fmt -p pocketstorage -- --check` clean, `EXIT:0` (`sdk-fmt.log`; a forwarded `--all` check only diffed the SDK's own generated `build.rs` under the remote toolchain) |
+| clippy | `-D warnings` `EXIT:0`, 0 warnings (`sdk-clippy.log`) |
+| build ×2 | byte-identical, `962223f3…a9b19` both (`sdk-build1.log`/`sdk-build2.log`, `cmp` clean) |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 52,652 B, `EXIT:0` (`sdk-check-fits.log`) |
+| fits | `11cd443  made for`, `FITS_EXIT:0` — **forwarded** |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | `launcher-build.log` — `native-11cd443-8d25cb555ed8 built`, `Compiling pocketstorage (1 of 1)`, 0.2.8. Scoped-local (`BUILD_LOCAL=1`): the legs launch `--offscreen`. One retry was needed after torchmaster's native-build held the launcher lock |
+
+### In game (fresh logs; canonical logs untouched, copies in `pocketstorage-e2e/`)
+
+`tooltip-11cd443/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L, M, I, J
+in one run. Phase M verbatim (abridged):
+
+```
+arranged: unit in hotbar slot 0, plain diamonds in hotbar: 52
+inventory screen: {"screen":"inventory","hotbar":[{"slot":0,"item":"pocketstorage:psu_1","count":1},{"slot":1,"item":"minecraft:diamond","count":5}]}
+hover points (parsed ui bounds): unit slot-0 at 141 187, diamond slot-1 at 159 187
+tooltip-box dark pixels: unit(shift)=599007 noshift=588294 diamond(shift)=567665
+tooltip PASS: shift-held unit hover draws a strictly larger tooltip box than the plain diamond hover (parsed geometry, screenshots taken), and the no-shift unit hover draws the smaller prompt box; exact wording read from the PNGs after the run
+```
+
+Vision (all three PNGs read back after the run, in `tooltip-11cd443/shots/`):
+`tooltip-unit.png` shows the inventory with the unit slot hovered and the
+tooltip — `Pocket Storage Unit Tier: 1`, `Holds 8 different items, up to 255 of
+each.`, `Automatically absorbs like items`, `on pickup, voids excess.`,
+`Sneak right-click a chest to deposit contents.`, `Sneak left-click a chest to
+withdraw matching contents.` — exactly the jar's lines. `tooltip-diamond.png`
+(Shift still held, plain diamond slot) shows only `Diamond`: neither the
+capacity line nor either hint. `tooltip-noshift.png` shows the name and only
+`Press <Shift> for info.`. The three observations agree with the parsed
+geometry and the pixel differential in the same run; no disagreement.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, M, I, J) |
+| tooltip selftest | `e2e-tooltip-selftest.log` (`TOOLTIP_SELFTEST=1`) | FAIL + `EXIT:1` at M (diamond box 568435 px vs unit 600909 px) |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K |
+| pickup selftest | `e2e-pickup-selftest.log` (`PICKUP_SELFTEST=1`) | FAIL + `EXIT:1` at L |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control-11cd443.log` (`CONTROL=1`) | control leg: unmodded game knows no unit id, then the full run PASS + `EXIT:0` |
+
+Copies in `evidence/pocketstorage-e2e/` as `e2e-launcher-11cd443-tooltip*.log`;
+the canonical logs are untouched. `fail()`'s verdict-in-tail restatement is
+preserved and visible in every FAIL leg.
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| tooltip lines (capacity, pickup, deposit/withdraw hints, shift prompt) | **tested** — phase M: shift-held unit hover screenshot read-opened shows tier 1's exact capacity line `Holds 8 different items, up to 255 of each.` and both hints (plus the two pickup lines); plain diamond hover under the same Shift shows only `Diamond`; no-shift unit hover shows only `Press <Shift> for info.`; parsed ui bounds + tooltip-box pixel differential asserted in-script |
+| advanced-tooltip `ID:` UUID line | not carried — no unit UUID state exists on the stack (recorded in the gate log); `TooltipEvent` also carries no `advanced` flag |
+| pickup-handler Pre route | blocked(ItemEntityRef::stack in item_picked_up for host player) — **unchanged, not retried** |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99) — **unchanged, not retried** |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) — **unchanged, not retried** |
+| everything else (tiers, recipes, gestures, lock, menu, pickup, drop/relaunch) | tested — phases A–L, I, J in the same run, unchanged from the pickup slice |
+
+**Changelog for the resubmission** (verbatim): *"0.2.8 adds the unit's tooltip
+lines: hovering a unit with Shift held shows its exact capacity line (tier 1:
+Holds 8 different items, up to 255 of each.), the pickup-absorption line, and
+the sneak-click deposit/withdraw hints, while without Shift it shows only
+Press Shift for info, as upstream does. All earlier behaviour (tiers, upgrades,
+gestures, locked containers, menu, pickup absorption) is re-proven in game at
+pin 11cd443."*
+
 ## Next slice
 
-The tooltip lines, the last deferred family of the recut slice: upstream's
-`appendHoverText` (`PocketStorageUnit.java:70-87`, jar lang in FINDINGS.md)
-shows the capacity line ("Holds %s different items, up to %s of each."), the
-deposit/withdraw hints, and (advanced) the unit UUID the port does not carry.
-`ItemPart::tooltip` is present at `11cd443` (gate above), so the slice is a
-client half on the machines-tier unit (no server behaviour changes), gated
-first on the tooltip event shape and on how `horizon-ctl` hovers a slot.
-In-game assertion: offscreen launch, unit with known contents in the inventory,
-hover its slot and screenshot — the read-opened PNG must show the exact capacity
-line for the held tier (tier 1: "Holds 8 different items, up to 255 of each.")
-and the deposit/withdraw hints, while the same hover over a plain diamond slot
-shows neither (counterfactual); a `SELFTEST` flip of the expected line must
-exit 1. The advanced-UUID line stays out unless a unit UUID is carried.
+The unit's UUID and the advanced-tooltip `ID:` line, the one tooltip row this
+slice recorded as not-carried: upstream mints a per-unit UUID (`PSU_UUID`,
+`StorageManager`) and shows its first 8 characters under advanced tooltips
+(F3+H). The slice would register a `pocketstorage:uuid` component, mint it on
+craft/give/upgrade, and append the `ID:` line from the global
+`Hooks::item_tooltip`, which unlike `ItemPart::tooltip` carries the `advanced`
+flag (gate that event's line position against the components' lines first).
+It fits the machines tier: the UUID is carried item state, like
+`pocketstorage:contents`. In-game assertion: read a unit's stored UUID from
+`ctl inventory` (its exact first 8 characters), enable advanced tooltips,
+hover the unit slot and screenshot — the read-opened PNG must show
+`ID: <those 8 characters>`, a plain diamond must show none, and a
+`TOOLTIP_SELFTEST`-style flip of the expected prefix must exit 1.
