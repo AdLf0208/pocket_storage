@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -136,7 +137,7 @@ def main() -> int:
         run("select", "1")
         wait(3)
 
-    def held_contents() -> tuple[str, list[tuple[str, int]]]:
+    def held_contents() -> tuple[str, list[tuple[str, int]], str]:
         reply = run("inventory")
         parsed = subprocess.run(
             [sys.executable, os.path.join(port, "tools/unit_state.py")],
@@ -151,7 +152,14 @@ def main() -> int:
         while f"S{index}_ITEM" in env:
             entries.append((env[f"S{index}_ITEM"], int(env[f"S{index}_COUNT"])))
             index += 1
-        return env.get("HELD", ""), entries
+        return env.get("HELD", ""), entries, env.get("UUID", "")
+
+    UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+    def expect_uuid(want: str, label: str) -> None:
+        got = held_contents()[2]
+        if got != want:
+            raise SystemExit(f"FAIL: {label}: the held unit's uuid is {got!r}, expected {want!r} unchanged")
 
     def expect_result(want_item: str | None, label: str) -> dict | None:
         got = result()
@@ -175,12 +183,14 @@ def main() -> int:
             raise SystemExit(f"FAIL: {label}: the grid still holds {grid}")
 
     def expect_held(want: str, diamonds: int | None) -> None:
-        held, entries = held_contents()
+        held, entries, _uuid = held_contents()
         if held != want:
             raise SystemExit(f"FAIL: the unit is {held!r}, expected {want}")
         want_entries = [] if diamonds is None else [("minecraft:diamond", diamonds)]
         if entries != want_entries:
             raise SystemExit(f"FAIL: {want} holds {entries}, expected {want_entries}")
+
+    state: dict[str, str] = {}
 
     def upgrade(label: str, target: str, materials: list[tuple[str, int]],
                 corners: list[str], above_below: list[str], left_right: list[str],
@@ -195,6 +205,7 @@ def main() -> int:
         consumed(materials, label)
         close_and_hold()
         expect_held(target, diamonds)
+        expect_uuid(state["uuid"], f"{label}: the upgrade preserves the unit uuid")
 
     # ---------------------------------------------------------------- tier 1
     print("== the carried tier-1 recipe crafts in a crafting table ==")
@@ -210,6 +221,14 @@ def main() -> int:
     consumed(tier1, "tier 1")
     close_and_hold()
     expect_held("pocketstorage:psu_1", None)
+    # The crafted unit mints its UUID on its first inventory tick (upstream's
+    # lazy `getData` mint): read it parsed from the held stack.
+    wait(12)
+    _held, _entries, crafted_uuid = held_contents()
+    if not UUID_RE.match(crafted_uuid):
+        raise SystemExit(f"FAIL: the crafted tier-1 unit carries uuid {crafted_uuid!r}, expected a canonical version-4 UUID (inventory: {run('inventory')})")
+    state["uuid"] = crafted_uuid
+    print(f"  the crafted unit minted its uuid (parsed): {crafted_uuid}")
 
     # ------------------------------------------------------- contents to move
     # No `clear` here: the craft consumed every ingredient, so the only thing in
@@ -218,9 +237,10 @@ def main() -> int:
     wait(3)
     run("chat", "/psu put minecraft:diamond 30")
     wait(12)
-    held, entries = held_contents()
+    held, entries, _uuid = held_contents()
     if held != "pocketstorage:psu_1" or entries != [("minecraft:diamond", 30)]:
         raise SystemExit(f"FAIL: the unit is {held!r} holding {entries}, expected psu_1 with 30 diamonds")
+    expect_uuid(state["uuid"], "/psu put preserves the unit uuid")
     print("  the unit holds 30 diamonds before the upgrade")
 
     # --------------------------------------------------------------- 1 -> 2
@@ -231,14 +251,17 @@ def main() -> int:
     place("minecraft:piston", ABOVE_BELOW)
     place("minecraft:chest", LEFT_RIGHT)
     place("pocketstorage:psu_1", [CENTRE])
-    expect_result("pocketstorage:psu_2", "gold + piston + chest around psu_1")
+    got2 = expect_result("pocketstorage:psu_2", "gold + piston + chest around psu_1")
+    if state["uuid"] not in json.dumps(got2):
+        raise SystemExit(f"FAIL: the tier-2 result does not carry the source unit's uuid {state['uuid']}: {got2}")
+    print(f"  the tier-2 result slot already carries the source uuid {state['uuid']}")
     take_into_hotbar()
     consumed(tier2, "upgrade 1->2")
     close_and_hold()
     if SELFTEST:
         # The flipped expectation: the contents must NOT have ridden along. The run
         # has to fail here, which is what proves the assertion above can.
-        held, entries = held_contents()
+        held, entries, _uuid = held_contents()
         if held == "pocketstorage:psu_2" and entries == [("minecraft:diamond", 30)]:
             raise SystemExit(
                 "FAIL: selftest: the upgraded unit kept its contents, the flipped "
@@ -247,6 +270,7 @@ def main() -> int:
         print("  selftest: the flipped contents expectation failed as it must")
         return 1
     expect_held("pocketstorage:psu_2", 30)
+    expect_uuid(state["uuid"], "upgrade 1->2 preserves the unit uuid")
 
     # --------------------------------------------------------------- 2 -> 3
     print("== diamonds upgrade tier 2 to 3 ==")
@@ -291,6 +315,7 @@ def main() -> int:
     wait(2)
     close_and_hold()
     expect_held("pocketstorage:psu_4", 30)
+    expect_uuid(state["uuid"], "the refused upgrade leaves the tier-4 unit's uuid unchanged")
 
     run("close")
     wait(2)

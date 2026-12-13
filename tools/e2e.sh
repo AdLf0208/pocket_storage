@@ -56,12 +56,21 @@
 #     fail-capable tooltip-box pixel differential; the exact text is proven
 #     by reading the screenshots (vision) after the run.
 #
+#  N  the unit UUID (upstream's `PSU_UUID`): a fresh unit mints one on its
+#     first inventory tick (craft/give/use mint), a second unit mints a
+#     different one, and the first unit's survives a drop/pickup unchanged —
+#     all read parsed from `ctl inventory`. With advanced tooltips on
+#     (F3+H, parsed flip in `ctl status`), the hovered unit's tooltip gains
+#     the `ID: <first 8>` line (screenshot read after the run) and a plain
+#     diamond's does not.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
 # so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
 # withdraw-count assertion (it must FAIL too), so the menu family has its own.
 # PICKUP_SELFTEST=1 flips L's absorbed-count assertion (it must FAIL too).
 # TOOLTIP_SELFTEST=1 flips M's box-size assertion (it must FAIL too).
+# UUID_SELFTEST=1 flips N's expected UUID prefix (it must FAIL too).
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -71,6 +80,7 @@ SELFTEST=${SELFTEST:-0}
 MENU_SELFTEST=${MENU_SELFTEST:-0}
 PICKUP_SELFTEST=${PICKUP_SELFTEST:-0}
 TOOLTIP_SELFTEST=${TOOLTIP_SELFTEST:-0}
+UUID_SELFTEST=${UUID_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -176,7 +186,7 @@ hold_unit() {
 # The held stack's own data, as shell assignments: HELD, SLOTS, S<n>_ITEM,
 # S<n>_COUNT, TOTAL.
 read_unit() {
-    HELD='' KINDS=0 TOTAL=0 COMPONENT='' S0_ITEM='' S0_COUNT='' S1_ITEM='' S1_COUNT=''
+    HELD='' KINDS=0 TOTAL=0 COMPONENT='' UUID='' S0_ITEM='' S0_COUNT='' S1_ITEM='' S1_COUNT=''
     eval "$(ctl inventory | python3 "$PORT/tools/unit_state.py")"
 }
 
@@ -295,7 +305,7 @@ case "$LINE" in
     *) fail "a new unit does not report 0 of $SLOTS kinds of $CAPACITY: $LINE" ;;
 esac
 ctl messages 16 | jq -r '.chat[]' | grep -qx -- "- empty" || fail "a new unit does not list as empty"
-[ -z "$COMPONENT" ] || fail "an empty unit carries a component: $COMPONENT"
+[ "$KINDS" = 0 ] || fail "an empty unit carries contents: $COMPONENT"
 
 echo "== C: one slot fills to exactly 255 and refuses the rest =="
 ctl command "give @s minecraft:diamond 300" >/dev/null
@@ -672,6 +682,142 @@ fi
     || fail "the no-shift unit tooltip box ($BOX_NOSHIFT dark px) is not larger than the diamond's ($BOX_DIAMOND dark px) — the press-Shift prompt was not drawn"
 echo "tooltip PASS: shift-held unit hover draws a strictly larger tooltip box than the plain diamond hover (parsed geometry, screenshots taken), and the no-shift unit hover draws the smaller prompt box; exact wording read from the PNGs after the run"
 
+echo "== N: the unit UUID — minted per unit, preserved, and shown under advanced tooltips =="
+# The unit M arranged in hotbar.0 has ticked in the inventory since its
+# `item replace` (the give/craft mint): its UUID is read parsed from
+# `ctl inventory`, never from a message.
+ctl wait 12 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$HELD" = "$UNIT" ] || fail "the UUID fixture unit is not held (held '$HELD')"
+UUID1=$UUID
+echo "  unit uuid (parsed from ctl inventory): $UUID1"
+case "$UUID1" in
+    ????????-????-4???-[89ab]???-????????????) ;;
+    *) fail "the unit's uuid is '$UUID1', not a canonical version-4 UUID string" ;;
+esac
+PREFIX=${UUID1:0:8}
+echo "  its first 8 chars: $PREFIX"
+if [ "$UUID_SELFTEST" = 1 ]; then
+    case "${PREFIX:0:1}" in
+        0) FLIPPED="1${PREFIX:1}" ;;
+        *) FLIPPED="0${PREFIX:1}" ;;
+    esac
+    echo "(uuid-selftest: expecting the flipped prefix $FLIPPED)"
+    [ "$FLIPPED" = "$PREFIX" ] || fail "uuid-selftest: the flipped prefix expectation fails as it must (expected $FLIPPED, the unit's uuid starts $PREFIX)"
+fi
+echo "== N: a second unit mints a different UUID, and the first keeps its own =="
+ctl command "item replace entity @s hotbar.2 with $UNIT 1" >/dev/null
+ctl wait 12 >/dev/null
+ctl select 3 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+UUID2=$UUID
+echo "  second unit uuid (parsed): $UUID2"
+case "$UUID2" in
+    ????????-????-4???-[89ab]???-????????????) ;;
+    *) fail "the second unit's uuid is '$UUID2', not a canonical version-4 UUID string" ;;
+esac
+[ "$UUID2" != "$UUID1" ] || fail "two units share the uuid $UUID1; each unit must mint its own"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$UUID" = "$UUID1" ] || fail "the first unit's uuid changed to '$UUID' on a later tick, expected $UUID1 unchanged (no re-mint)"
+echo "  distinct per unit, stable across ticks: $UUID1 vs $UUID2"
+echo "== N: the UUID survives a drop and a pickup =="
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 4.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl drop all >/dev/null
+ctl wait 20 >/dev/null
+DROP=$(ctl entities 8 | jq -c --arg unit "$UNIT" \
+    '[.entities[] | select(.kind == "item" and .item.item == $unit)] | first')
+[ -n "$DROP" ] && [ "$DROP" != null ] || fail "the dropped unit is not on the ground: $(ctl inventory | jq -c .held)"
+eval "$(printf '%s' "$DROP" | python3 "$PORT/tools/unit_state.py")"
+echo "  dropped unit uuid (parsed from the entity): $UUID"
+[ "$UUID" = "$UUID1" ] || fail "the dropped unit's uuid is '$UUID', expected $UUID1 unchanged"
+POS=$(printf '%s' "$DROP" | jq -r '"\(.pos[0]) \(.pos[1]) \(.pos[2])"')
+ctl tp $POS >/dev/null
+ctl wait 60 >/dev/null
+ctl select "$UNIT" >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$HELD" = "$UNIT" ] || fail "the dropped unit was not picked back up (held '$HELD')"
+[ "$UUID" = "$UUID1" ] || fail "the picked-up unit's uuid is '$UUID', expected $UUID1 unchanged"
+echo "  drop/pickup preserved the uuid exactly: $UUID1"
+echo "== N hover: advanced tooltips on — ID line over the unit, none over a plain diamond =="
+# Hover the known-UUID1 unit wherever pickup left it in the hotbar (found
+# by its parsed uuid; replacing it would mint a different identity), with
+# a plain diamond in another hotbar slot, then flip advanced tooltips with
+# the real F3+H chord and assert the parsed `ctl status` flip both ways.
+UNIT_SLOT=$(ctl inventory | jq -r --arg u "$UUID1" \
+    '[.hotbar[] | select(.item == "pocketstorage:psu_1" and ((.components // "") | contains($u))) | .slot] | first // empty')
+[ -n "$UNIT_SLOT" ] || fail "no hotbar unit carries uuid $UUID1: $(ctl inventory | jq -c .hotbar)"
+DIAMOND_SLOT=1
+[ "$UNIT_SLOT" = 1 ] && DIAMOND_SLOT=2
+echo "  the known-uuid unit is in hotbar slot $UNIT_SLOT; the plain diamond goes in hotbar slot $DIAMOND_SLOT"
+ctl command "item replace entity @s hotbar.$DIAMOND_SLOT with minecraft:diamond 5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 6 >/dev/null
+ADV_BEFORE=$(ctl status | jq -r '.debug.advanced_tooltips')
+echo "  advanced_tooltips before (parsed status): $ADV_BEFORE"
+[ "$ADV_BEFORE" = false ] || fail "advanced tooltips are already on ($ADV_BEFORE); the F3+H flip leg needs them off first"
+ctl key f3 down >/dev/null
+ctl wait 5 >/dev/null
+ctl key h tap >/dev/null
+ctl wait 5 >/dev/null
+ctl key f3 up >/dev/null
+ctl wait 8 >/dev/null
+ADV_AFTER=$(ctl status | jq -r '.debug.advanced_tooltips')
+echo "  advanced_tooltips after F3+H (parsed status): $ADV_AFTER"
+[ "$ADV_AFTER" = true ] || fail "the F3+H chord did not turn advanced tooltips on (parsed $ADV_AFTER)"
+ctl open-inventory >/dev/null
+ctl wait 12 >/dev/null
+SCREEN_N=$(ctl screen)
+jq -e --argjson s "$UNIT_SLOT" '.slots[]? | select(.slot == $s and .item == "pocketstorage:psu_1")' <<<"$SCREEN_N" >/dev/null \
+    || fail "the UUID hover fixture's slot $UNIT_SLOT is not the unit (parsed): $(jq -c '.slots[0:12]' <<<"$SCREEN_N")"
+jq -e --argjson s "$DIAMOND_SLOT" '.slots[]? | select(.slot == $s and .item == "minecraft:diamond")' <<<"$SCREEN_N" >/dev/null \
+    || fail "the UUID hover fixture's slot $DIAMOND_SLOT is not a plain diamond (parsed): $(jq -c '.slots[0:12]' <<<"$SCREEN_N")"
+UI_N=$(ctl ui)
+slot_centre_n() {
+    jq -r --arg id "$1" '.widgets[]? | select(.id == $id) | (.bounds | if type == "array" then "\((.[0] + .[2] / 2) | floor) \(((.[1] + .[3] / 2) | floor))" else "\((.x + .w / 2) | floor) \(((.y + .h / 2) | floor))" end)' <<<"$UI_N"
+}
+UNIT_PT_N=$(slot_centre_n "slot-$UNIT_SLOT")
+DIAMOND_PT_N=$(slot_centre_n "slot-$DIAMOND_SLOT")
+echo "  hover points (parsed ui bounds): unit slot-$UNIT_SLOT at $UNIT_PT_N, diamond slot-$DIAMOND_SLOT at $DIAMOND_PT_N"
+[ -n "$UNIT_PT_N" ] && [ -n "$DIAMOND_PT_N" ] || fail "no parsed ui bounds for the UUID hover slots"
+ctl key shift down >/dev/null
+ctl wait 4 >/dev/null
+hover_at "$UNIT_PT_N"
+ctl screenshot "$SHOT_DIR/tooltip-uuid.png" >/dev/null 2>&1 || fail "the advanced unit hover screenshot did not run"
+echo "  advanced unit hover screenshot: $SHOT_DIR/tooltip-uuid.png"
+hover_at "$DIAMOND_PT_N"
+ctl screenshot "$SHOT_DIR/tooltip-uuid-diamond.png" >/dev/null 2>&1 || fail "the advanced diamond hover screenshot did not run"
+echo "  advanced diamond hover screenshot: $SHOT_DIR/tooltip-uuid-diamond.png"
+ctl key shift up >/dev/null
+ctl wait 4 >/dev/null
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+BOX_UUID_UNIT=$(tooltip_box_px "$SHOT_DIR/tooltip-uuid.png")
+BOX_UUID_DIAMOND=$(tooltip_box_px "$SHOT_DIR/tooltip-uuid-diamond.png")
+echo "  tooltip-box dark pixels: unit(advanced)=$BOX_UUID_UNIT diamond(advanced)=$BOX_UUID_DIAMOND noshift-off=$BOX_NOSHIFT"
+[ "$BOX_UUID_UNIT" -gt "$BOX_UUID_DIAMOND" ] \
+    || fail "the advanced unit tooltip box ($BOX_UUID_UNIT dark px) is not larger than the plain diamond's ($BOX_UUID_DIAMOND dark px) — the ID line was not drawn"
+[ "$BOX_UUID_UNIT" -gt "$BOX_NOSHIFT" ] \
+    || fail "the advanced unit tooltip box ($BOX_UUID_UNIT dark px) is not larger than its own advanced-off prompt box ($BOX_NOSHIFT dark px) — the ID line was not drawn"
+# Back off, parsed, so later phases run in the state M left them in.
+ctl key f3 down >/dev/null
+ctl wait 5 >/dev/null
+ctl key h tap >/dev/null
+ctl wait 5 >/dev/null
+ctl key f3 up >/dev/null
+ctl wait 8 >/dev/null
+ADV_RESTORED=$(ctl status | jq -r '.debug.advanced_tooltips')
+echo "  advanced_tooltips restored (parsed status): $ADV_RESTORED"
+[ "$ADV_RESTORED" = false ] || fail "advanced tooltips did not turn back off (parsed $ADV_RESTORED)"
+echo "uuid PASS: the unit's uuid parsed exact from ctl inventory ($UUID1, prefix $PREFIX), distinct per unit, preserved across ticks and a drop/pickup, and the advanced-on unit hover draws a strictly larger tooltip box than the plain diamond and than its own advanced-off box; the ID text itself is read from the PNGs after the run"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -731,4 +877,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it)"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond"

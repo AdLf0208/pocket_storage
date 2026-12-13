@@ -23,17 +23,18 @@ pub mod runtime;
 use mod_api::{
     self, ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
     CraftingGrid, CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host,
-    HostSide, HostTransaction, ITEMS, Identifier, InteractionResult, ItemKey, ItemPart,
-    ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ItemPlace, ItemResource, ItemStack,
-    LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace,
-    MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RegistrationContext,
+    HostSide, HostTransaction, ITEMS, Identifier, InteractionResult, InventoryTickEvent, ItemKey,
+    ItemPart, ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ItemPlace, ItemResource, ItemStack,
+    ItemTooltipEvent, LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef,
+    MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RegistrationContext,
     RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag, TagsUpdatedEvent, Text,
     TooltipEvent, UseItemEvent,
 };
 
 use crate::runtime::{
     Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
-    container_allows_transfer, is_unit, menu_click_plan, menu_rows, tier_of, tooltip_lines,
+    UUID_COMPONENT, advanced_id_line, container_allows_transfer, id_line_insert_index, is_unit,
+    is_uuid, menu_click_plan, menu_rows, tier_of, tooltip_lines, uuid_or_mint,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -87,6 +88,54 @@ impl Component for ContentsComponent {
     }
 }
 
+/// The stack component a unit's UUID rides (upstream's `PSU_UUID`): its
+/// canonical string form, so a saved, thrown or picked-up unit keeps the
+/// same identity — and the same advanced-tooltip `ID:` line — it was minted
+/// with.
+struct UuidComponent;
+
+impl Component for UuidComponent {
+    /// The canonical UUID string.
+    type Value = String;
+
+    fn id(&self) -> &str {
+        UUID_COMPONENT
+    }
+
+    fn decode(&self, value: &Tag) -> Option<Self::Value> {
+        match value {
+            Tag::String(text) => Some(text.to_string_lossy()),
+            _ => None,
+        }
+    }
+
+    fn encode(&self, value: Self::Value) -> Tag {
+        Tag::String(value.as_str().into())
+    }
+}
+
+/// Entropy for a minted UUID: the wall clock's nanoseconds folded with a
+/// process-local counter and the pid (the mod has no randomness source of
+/// its own; two mints in one tick still differ by the counter).
+fn mint_entropy() -> u128 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tick = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |span| span.as_nanos());
+    nanos ^ u128::from(tick).rotate_left(41) ^ (u128::from(std::process::id()) << 96)
+}
+
+/// Gives `stack` a UUID when it carries none worth keeping (upstream
+/// `getData`'s lazy mint): an existing valid UUID is left exactly as it is.
+fn ensure_uuid(stack: &mut ItemStack) {
+    let existing = stack.get(&UuidComponent);
+    let value = uuid_or_mint(existing.as_deref(), mint_entropy());
+    if existing.as_deref() != Some(value.as_str()) {
+        let _ = stack.set(&UuidComponent, value);
+    }
+}
+
 /// The mod has no settings and keeps no state between hooks: everything a call
 /// needs is in the held stack and the container it talks to.
 #[derive(Default)]
@@ -129,6 +178,37 @@ impl Hooks for Mod {
         if !event.types.iter().any(|known| known == COMPONENT) {
             event.types.push(COMPONENT.to_owned());
         }
+        if !event.types.iter().any(|known| known == UUID_COMPONENT) {
+            event.types.push(UUID_COMPONENT.to_owned());
+        }
+    }
+
+    /// The advanced-tooltip `ID:` line (upstream's `appendHoverText` tail):
+    /// with advanced tooltips on and a UUID on the unit's stack, the line
+    /// `ID: <first 8>` goes right after this mod's own part lines — the
+    /// position upstream's item tooltip gives it, before the component and
+    /// advanced lines the global event already carries. A plain item, a
+    /// unit without a UUID, or advanced off adds nothing.
+    fn item_tooltip(&self, host: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
+        if !event.advanced {
+            return;
+        }
+        let item = event.stack.item().id(host);
+        if tier_of(&item).is_none() {
+            return;
+        }
+        let Some(uuid) = event.stack.get(&UuidComponent) else {
+            return;
+        };
+        let Some(line) = advanced_id_line(Some(&uuid), event.advanced) else {
+            return;
+        };
+        let shift_down = host.modifiers().bits & SHIFT_BIT != 0;
+        let part_lines = tooltip_lines(&item, shift_down).len();
+        let at = id_line_insert_index(part_lines, event.lines.len());
+        // Gray, as upstream's line; its italic is a style the line tuple
+        // cannot carry (the style type is not exported at the mod_api root).
+        event.lines.insert(at, (Text::literal(line), TOOLTIP_GRAY));
     }
 
     /// A sneak right click on a container empties the held unit into it, all but
@@ -555,6 +635,7 @@ fn write_contents(
     contents: &Contents,
 ) -> bool {
     let mut stack = stack.clone();
+    ensure_uuid(&mut stack);
     if contents.is_empty() {
         stack.remove(&ContentsComponent);
     } else if stack
@@ -860,6 +941,32 @@ const TOOLTIP_GRAY: u32 = 0xFFAA_AAAA;
 
 #[mod_api::horizon_part]
 impl ItemPart for UnitItem {
+    /// The lazy mint (upstream `getData`): a unit carried in a player
+    /// inventory without a UUID — freshly crafted, given or looted — gains
+    /// one on its first tick there, and keeps it for good after that.
+    fn inventory_tick(&self, host: &mut dyn ServerHost, event: &mut InventoryTickEvent<'_>) {
+        if event
+            .stack
+            .get(&UuidComponent)
+            .is_some_and(|uuid| is_uuid(&uuid))
+        {
+            return;
+        }
+        let Some(player) = host.players().acting_player() else {
+            return;
+        };
+        let place = ItemPlace::PlayerSlot {
+            player: player.uuid(),
+            slot: event.slot,
+        };
+        let minted = uuid_or_mint(None, mint_entropy());
+        let _ = host.transaction(|host, tx| {
+            Ok::<bool, ()>(place.edit(host, tx, |stack| {
+                let _ = stack.set(&UuidComponent, minted.clone());
+            }))
+        });
+    }
+
     /// The unit's own tooltip lines (upstream's `appendHoverText`): detailed
     /// lines while Shift is down, the press-Shift prompt otherwise. The
     /// `TooltipEvent` carries no flag of its own, so Shift is read from the
@@ -974,6 +1081,7 @@ fn write_unit_slot(
     contents: &Contents,
 ) -> bool {
     let mut stack = stack.clone();
+    ensure_uuid(&mut stack);
     if contents.is_empty() {
         stack.remove(&ContentsComponent);
     } else if stack
@@ -1395,6 +1503,11 @@ impl CraftingRecipeKind for UpgradeKind {
         // Upstream's `UpgradeRecipe` builds the next tier's unit and copies the old
         // unit's own data onto it: what the unit held rides along, nothing else does.
         out.copy_component_from(unit, COMPONENT);
+        // The UUID rides the same way (`UpgradeRecipe.assemble` sets
+        // `PSU_UUID` from the source unit); a source that never minted one
+        // leaves the result to mint here, on the craft.
+        out.copy_component_from(unit, UUID_COMPONENT);
+        ensure_uuid(&mut out);
         Some(out)
     }
 }

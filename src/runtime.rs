@@ -15,6 +15,11 @@
 /// The registered item component that holds a unit's contents.
 pub const COMPONENT: &str = "pocketstorage:contents";
 
+/// The registered item component that holds a unit's own UUID: upstream's
+/// `PSU_UUID` (`PocketStorage.PSU_UUID`, a persistent/networked UUID
+/// component), stored here as its canonical string form.
+pub const UUID_COMPONENT: &str = "pocketstorage:uuid";
+
 /// One of the four tiers the mod ships: its item, its slots and its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tier {
@@ -67,9 +72,9 @@ pub fn tier_of(item: &str) -> Option<Tier> {
 /// (PocketStorageUnit.java:63-87) with the jar's lang text. With Shift down:
 /// the tier's capacity line, the pickup-absorption line, and the deposit and
 /// withdraw hints. Without Shift, only the prompt to press it. A non-unit
-/// adds no lines. The advanced-tooltip UUID line has no state here — a unit
-/// carries its `pocketstorage:contents` only, never a UUID — so it is not
-/// part of these lines.
+/// adds no lines. The advanced-tooltip UUID line is separate
+/// ([`advanced_id_line`]): it is not Shift-gated upstream, and the global
+/// tooltip event that carries the advanced flag inserts it after these.
 #[must_use]
 pub fn tooltip_lines(item: &str, shift_down: bool) -> Vec<String> {
     let Some(tier) = tier_of(item) else {
@@ -88,6 +93,84 @@ pub fn tooltip_lines(item: &str, shift_down: bool) -> Vec<String> {
         "Sneak right-click a chest to deposit contents.".to_owned(),
         "Sneak left-click a chest to withdraw matching contents.".to_owned(),
     ]
+}
+
+/// Whether `text` is a canonical UUID string (`8-4-4-4-12` hex groups).
+#[must_use]
+pub fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// A canonical version-4 UUID string minted from `entropy` (upstream's
+/// `UUID.randomUUID()`): the version and variant nibbles are forced, the
+/// rest is the entropy. The glue feeds call time and a counter in.
+#[must_use]
+pub fn uuid_from_entropy(mut entropy: u128) -> String {
+    // Version 4 is the `4` at the start of the third group; the variant is
+    // `10xx` at the start of the fourth.
+    entropy = (entropy & !(0xfu128 << 76)) | (0x4u128 << 76);
+    entropy = (entropy & !(0x3u128 << 62)) | (0x2u128 << 62);
+    let hex: Vec<char> = format!("{entropy:032x}").chars().collect();
+    let group = |range: std::ops::Range<usize>| hex[range].iter().collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        group(0..8),
+        group(8..12),
+        group(12..16),
+        group(16..20),
+        group(20..32)
+    )
+}
+
+/// The first group of a canonical UUID (upstream's `substring(0, 8)`), or
+/// `None` when the text is not one.
+#[must_use]
+pub fn uuid_prefix(uuid: &str) -> Option<String> {
+    if is_uuid(uuid) {
+        Some(uuid[..8].to_owned())
+    } else {
+        None
+    }
+}
+
+/// The stored UUID worth keeping, or a freshly minted one: `getData` keeps
+/// an existing UUID (so drop, pickup and upgrade preserve it) and mints a
+/// `randomUUID()` only when the stack carries none worth keeping.
+#[must_use]
+pub fn uuid_or_mint(existing: Option<&str>, entropy: u128) -> String {
+    match existing {
+        Some(uuid) if is_uuid(uuid) => uuid.to_owned(),
+        _ => uuid_from_entropy(entropy),
+    }
+}
+
+/// The advanced-tooltip line of `appendHoverText`: with advanced tooltips
+/// (F3+H) and a UUID on the stack, `ID: <first 8 chars>`; nothing otherwise.
+#[must_use]
+pub fn advanced_id_line(uuid: Option<&str>, advanced: bool) -> Option<String> {
+    if !advanced {
+        return None;
+    }
+    uuid_prefix(uuid?).map(|prefix| format!("ID: {prefix}"))
+}
+
+/// Where the `ID:` line goes in the finished tooltip list the global
+/// `item_tooltip` event sees: after the name line and this mod's part lines
+/// (upstream's position, before component and advanced lines), clamped to
+/// the list when it is shorter than expected.
+#[must_use]
+pub fn id_line_insert_index(part_lines: usize, total_lines: usize) -> usize {
+    (1 + part_lines).min(total_lines)
 }
 
 /// Whether an item id is one of the mod's storage units.
@@ -1525,6 +1608,63 @@ mod tests {
         assert!(tooltip_lines("minecraft:diamond", true).is_empty());
         assert!(tooltip_lines("minecraft:diamond", false).is_empty());
         assert!(tooltip_lines("pocketstorage:psu_5", true).is_empty());
+    }
+
+    #[test]
+    fn a_minted_uuid_is_canonical_and_carries_its_first_eight() {
+        // Upstream mints `UUID.randomUUID()` (PocketStorageUnit.getData) and
+        // shows `ID: ` + its first 8 chars: the minted text is a canonical
+        // version-4 UUID string and the prefix is its first group.
+        let uuid = uuid_from_entropy(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(uuid.len(), 36, "a canonical UUID string: {uuid}");
+        assert!(is_uuid(&uuid), "the minted text parses as a UUID: {uuid}");
+        assert_eq!(&uuid[14..15], "4", "version nibble: {uuid}");
+        assert!(
+            matches!(&uuid[19..20], "8" | "9" | "a" | "b"),
+            "variant nibble: {uuid}"
+        );
+        assert_eq!(uuid_prefix(&uuid), Some(uuid[..8].to_owned()));
+        assert_eq!(uuid_prefix(&uuid).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn the_advanced_id_line_needs_advanced_mode_and_a_valid_uuid() {
+        // `appendHoverText`: advanced (F3+H) + a UUID on the stack adds
+        // `ID: <first 8>`; without advanced, or with no/invalid UUID, nothing.
+        let uuid = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        assert_eq!(
+            advanced_id_line(Some(uuid), true),
+            Some("ID: 9f3ac217".to_owned())
+        );
+        assert_eq!(advanced_id_line(Some(uuid), false), None);
+        assert_eq!(advanced_id_line(None, true), None);
+        assert_eq!(advanced_id_line(Some("not-a-uuid"), true), None);
+        assert_eq!(advanced_id_line(Some("9f3ac217"), true), None);
+    }
+
+    #[test]
+    fn an_existing_uuid_is_preserved_and_a_missing_one_is_minted() {
+        // `getData` keeps the stack's UUID (drop/pickup/upgrade preserve it)
+        // and mints only when there is none worth keeping.
+        let existing = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        assert_eq!(uuid_or_mint(Some(existing), 0), existing);
+        let minted = uuid_or_mint(None, 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert!(is_uuid(&minted), "the minted fallback is a UUID: {minted}");
+        let replaced = uuid_or_mint(Some("garbage"), 0);
+        assert!(
+            is_uuid(&replaced),
+            "an invalid stored value is re-minted: {replaced}"
+        );
+        assert_ne!(replaced, "garbage");
+    }
+
+    #[test]
+    fn the_id_line_inserts_after_the_parts_lines_and_clamps_to_the_list() {
+        // The global tooltip event sees name + part lines + component lines;
+        // upstream's ID line sits right after the part (shift/prompt) lines.
+        assert_eq!(id_line_insert_index(5, 9), 6);
+        assert_eq!(id_line_insert_index(1, 3), 2);
+        assert_eq!(id_line_insert_index(5, 4), 4);
     }
 
     #[test]

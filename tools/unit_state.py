@@ -27,6 +27,8 @@ import sys
 # are matched by name, not by order.
 OBJECT = re.compile(r"\{([^{}]*)\}")
 PAIR = re.compile(r'(slot|id|count):("[^"]*"|[^,}]+)')
+# The unit's own UUID component, as a string tag in the components SNBT.
+UUID_OF = re.compile(r'pocketstorage:uuid"?\s*[:=]\s*"?([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})')
 
 
 def entries(components: str) -> list[tuple[int, str, int]]:
@@ -68,6 +70,8 @@ def main() -> None:
         print(f"S{index}_COUNT={count}")
     print(f"TOTAL={total}")
     print(f"COMPONENT={shell(components)}")
+    found_uuid = UUID_OF.search(components)
+    print(f"UUID={shell(found_uuid.group(1) if found_uuid else '')}")
 
 
 if __name__ == "__main__":

@@ -992,18 +992,185 @@ Press Shift for info, as upstream does. All earlier behaviour (tiers, upgrades,
 gestures, locked containers, menu, pickup absorption) is re-proven in game at
 pin 11cd443."*
 
+## Unit UUID + advanced-tooltip ID line (2026-12-13)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.9**,
+`pocketstorage.hmod` **56,466 B**
+`76ea82b5cda761a499a10b9919a432494dd7c406ed534aadafad99dd6db84a15`, 33 entries
+(was 0.2.8, 52,652 B, `962223f3…a9b19`). Held, not published by this slice
+(0.2.8 was just published as PR #2094; the orchestrator appends via the publisher).
+
+### Gate first, per part (`evidence/pocketstorage/uuid-11cd443/gate-uuid.txt`)
+
+Slot status first: 5/5 running, no pocketstorage lease or waiter — nothing to adopt.
+
+Upstream (Flanks255/PocketStorage `@7257f80`, shallow clone re-read for this
+gate, deleted after): `PocketStorage.java:52` registers the persistent,
+network-synchronized `pocketstorage:psu_uuid` UUID component;
+`PocketStorageUnit.getData :204-226` is the lazy mint — keep an existing
+UUID, else mint `UUID.randomUUID()` onto the stack — and every use path goes
+through it, so a crafted/given/looted unit carries none until first use.
+`UpgradeRecipe.assemble :42-49` copies the source unit's UUID onto the
+upgrade result when present. `appendHoverText :80-87` adds
+`ID: <first 8 chars>` (gray italic) after the shift/prompt lines when
+advanced tooltips are on and a UUID is present. Drop/pickup/save keep the
+component, hence the identity.
+
+| Part | Verdict |
+|---|---|
+| `pocketstorage:uuid` component register | **shipped** — `Hooks::component_types` push, the `pocketstorage:contents` pattern; value is the canonical UUID string tag (upstream's persistent codec is the 4-int form — recorded deviation, same shape choice as `contents` vs upstream's `Slots` NBT) |
+| mint on craft (tier-1 vanilla recipe) | `prepare_item_craft` **blocked(prepare_item_craft result not exposed)** (its event carries no result and the dispatch returns early when one exists); `item_crafted` is listen-only with a borrowed stack. Shipped instead through `ItemPart::inventory_tick` — the lazy-`getData` equivalent: a crafted/given/looted unit mints on its first inventory tick |
+| mint/preserve on upgrade | **shipped** — `UpgradeKind::assemble` copies the uuid component from the centre unit (`copy_component_from`), minting when the source never minted |
+| mint on give / first use | **shipped** — `inventory_tick`, plus ensure-on-write in `write_contents`/`write_unit_slot` (`/psu put`, gestures, menu, pickup writes) |
+| advanced `ID:` line via global `Hooks::item_tooltip` | **shipped** — `ItemTooltipEvent.advanced` is the F3+H flag; the line inserts at `1 + part-lines` (name + this mod's `ItemPart` lines), upstream's exact position before component/advanced lines, clamped to the list. Gray; upstream's italic cannot be carried (the style type is not exported at the `mod_api` root) — recorded deviation |
+| preservation (drop/pickup/relaunch, ticks) | **shipped** — the component rides the stack like `contents`; the mint never overwrites a valid existing UUID |
+| `StorageManager` by-UUID commands (`/psu open|list|recover <uuid>`) | not ported — contents ride the stack here, there is no world registry of units; `/psu open` opens the held unit. Next slice (below) |
+| legacy `custom_data` UUID migration | not carried — this port never shipped a unit with a `custom_data` UUID, so no such stack exists to migrate |
+
+Recorded deviations: the component id is `pocketstorage:uuid` (the port's
+own name, as `contents` already deviates from upstream's `Slots` NBT, not
+upstream's `psu_uuid`); the stored form is the canonical string, not
+UUIDUtil's int-array codec; the ID line is gray without upstream's italic.
+
+### What it adds
+
+- **`pocketstorage:uuid`** (`src/lib.rs` `UuidComponent`): registered beside
+  `contents`, networked with the stack.
+- **Mint**: `UnitItem::inventory_tick` writes a fresh UUID into a carried
+  unit's slot (transaction edit, the porter pattern) when it has none;
+  `ensure_uuid` in both stack-write helpers covers every mod write path;
+  upgrade `assemble` copies-or-mints. Entropy is wall-clock nanos folded
+  with a process counter and pid (`runtime::uuid_from_entropy` forces the
+  version-4/variant nibbles).
+- **The line**: `runtime::advanced_id_line` + `id_line_insert_index`;
+  `Hooks::item_tooltip` inserts `ID: <first 8>` for a unit under advanced
+  tooltips, and nothing for any other item or without advanced.
+
+### TDD (red first)
+
+`uuid-11cd443/sdk-uuid-test-red.log`: the four UUID tests written before the
+rules existed — `cargo test` failed to compile (17 errors:
+`uuid_from_entropy`, `advanced_id_line`, `uuid_or_mint`… not found),
+`EXIT:101`. Green after: **45 passed** (41 carried + 4 UUID),
+`sdk-test-final.log`. The mint test also asserts the version/variant
+nibbles after the first game run caught a wrong variant mask
+(`0xc << 62` sets bits 65–64, measured in game as a `…-f028-…` fourth
+group) — fixed to `0x3`/`0x2` at bits 63–62.
+
+### Ladder (`uuid-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test-final.log` — 45 passed, `EXIT:0` |
+| fmt + clippy | forwarded `cargo fmt -p pocketstorage -- --check` clean; clippy `-D warnings` `EXIT:0`, 0 warnings (`sdk-fmt.log`, `sdk-fmtclippy2.log`) |
+| build ×2 | byte-identical, `76ea82b5…4a15` both (`sdk-build1.log`/`sdk-build2.log`, 56,466 B) |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 56,466 B, `EXIT:0` (`sdk-check-fits.log`) |
+| fits | `11cd443  made for`, `FITS_EXIT:0` — **forwarded** |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | `launcher-build.log` — `native-11cd443-a7f0c30f82f3 built`, `Compiling pocketstorage (1 of 1)`, 0.2.9. Scoped-local (`BUILD_LOCAL=1`): the legs launch `--offscreen`; no launcher-lock retry was needed |
+
+### In game (fresh logs; canonical logs untouched, copies in `pocketstorage-e2e/`)
+
+`uuid-11cd443/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L, M, N, I,
+J in one run. Phase N verbatim (abridged):
+
+```
+unit uuid (parsed from ctl inventory): 0022f30c-2ac1-4ef8-b028-39dfb19a7f04
+its first 8 chars: 0022f30c
+second unit uuid (parsed): 0022f248-99b4-41f7-a520-17e155cd06e1
+distinct per unit, stable across ticks: 0022f30c-… vs 0022f248-…
+dropped unit uuid (parsed from the entity): 0022f30c-2ac1-4ef8-b028-39dfb19a7f04
+drop/pickup preserved the uuid exactly: 0022f30c-2ac1-4ef8-b028-39dfb19a7f04
+advanced_tooltips before (parsed status): false
+advanced_tooltips after F3+H (parsed status): true
+tooltip-box dark pixels: unit(advanced)=651994 diamond(advanced)=600392 noshift-off=585676
+advanced_tooltips restored (parsed status): false
+uuid PASS: …
+```
+
+Phase J gained the preservation legs, verbatim:
+
+```
+the crafted unit minted its uuid (parsed): 0022f23d-e68f-4af3-a449-91e63084f28c
+gold + piston + chest around psu_1 -> {"components": "{...\"pocketstorage:uuid\":\"0022f23d-e68f-4af3-a449-91e63084f28c\"}", "count": 1, "item": "pocketstorage:psu_2", "slot": 200}
+the tier-2 result slot already carries the source uuid 0022f23d-e68f-4af3-a449-91e63084f28c
+diamond + piston + chest around psu_2 -> {… "item": "pocketstorage:psu_3" … same uuid …}
+piston + chest + nether star around psu_3 -> {… "item": "pocketstorage:psu_4" … same uuid …}
+```
+
+Vision (all read back after the run, in `uuid-11cd443/shots/`):
+`tooltip-uuid.png` shows the tier-1 unit hovered (Shift held, advanced on)
+with `Holds 8 different items, up to 255 of each.`, both pickup lines, both
+sneak hints, then `ID: 0022f30c` verbatim — the exact parsed prefix of the
+unit's inventory UUID above — then vanilla's `pocketstorage:psu_1` and
+`15 component(s)`. `tooltip-uuid-diamond.png` (advanced still on) shows
+only `Diamond`, `minecraft:diamond`, `14 component(s)`: no ID line.
+`tooltip-unit.png` (phase M, advanced off) shows the five detail lines and
+no ID line. The menu shot agrees with phase K's parsed screen. No
+disagreement between vision and the parsed/pixel verdicts.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, M, N, I, J) |
+| uuid selftest | `e2e-uuid-selftest.log` (`UUID_SELFTEST=1`) | FAIL + `EXIT:1` at N (flipped prefix expectation) |
+| tooltip selftest | `e2e-tooltip-selftest.log` (`TOOLTIP_SELFTEST=1`) | FAIL + `EXIT:1` at M |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K |
+| pickup selftest | `e2e-pickup-selftest.log` (`PICKUP_SELFTEST=1`) | FAIL + `EXIT:1` at L |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control-11cd443.log` (`CONTROL=1`) | control leg: unmodded game knows no unit id, then the full run PASS + `EXIT:0` |
+
+Copies in `evidence/pocketstorage-e2e/` as `e2e-launcher-11cd443-uuid*.log`;
+the canonical logs are untouched. `fail()`'s verdict-in-tail restatement is
+preserved and visible in every FAIL leg.
+
+Harness trap kept for the next slice: the legs run as
+`eval "$(launcher-game.sh env pocketstorage)"` then
+`build-slot.sh run --step e2e -- bash ports/pocketstorage/tools/e2e.sh`;
+`build-slot.sh e2e -- … launcher-game.sh run …` instead routes through the
+retired `tools/horizon.py` rebuild and dies on the deleted
+`compatibility.json` (measured this slice, `EXIT:1`).
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| unit UUID mint (craft tier-1, give/replace, first use) | **tested** — phase J: the crafted tier-1 unit's uuid parsed from `ctl inventory` is canonical; phase N: an `item replace`d unit mints on tick, a second unit mints a different one (both parsed exact) |
+| UUID preservation (upgrade, drop/pickup, ticks, `/psu put`) | **tested** — phase J: the tier-2 result slot carries the source uuid before the take, tiers 3–4 keep it parsed exact, `/psu put` keeps it; phase N: drop entity and re-pickup keep it parsed exact, later ticks never re-mint |
+| advanced-tooltip `ID:` line | **tested** — phase N: F3+H parsed flip (`ctl status` false→true→false), advanced unit hover screenshot read-opened shows `ID: 0022f30c` verbatim over the unit after the hint lines, plain diamond hover shows no ID line; advanced-off unit hover (phase M) shows no ID line |
+| tooltip lines (capacity, pickup, hints, shift prompt) | **tested** — phase M, unchanged, in the same run |
+| by-UUID commands (`/psu open|list|recover <uuid>`, `StorageManager`) | not ported — no world unit registry (contents ride the stack); next slice |
+| pickup-handler Pre route | blocked(ItemEntityRef::stack in item_picked_up for host player) — **unchanged, not retried** |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99) — **unchanged, not retried** |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) — **unchanged, not retried** |
+| `prepare_item_craft` mint | blocked(prepare_item_craft result not exposed) — recorded in the gate; the tick mint covers craft observably |
+| everything else (tiers, recipes, gestures, lock, menu, pickup, drop/relaunch) | tested — phases A–M, I, J in the same run, unchanged from the tooltip slice |
+
+**Changelog for the resubmission** (verbatim): *"0.2.9 adds the unit UUID:
+each unit carries a pocketstorage:uuid component minted on craft, give or
+first use and kept across upgrades, drop and pickup, and advanced tooltips
+show ID: plus its first 8 characters over the unit — never over a plain
+item. The crafting legs now assert the crafted tier-1 unit mints a UUID
+and every upgrade result carries the source unit's UUID unchanged. All
+earlier behaviour (tiers, upgrades, gestures, locked containers, menu,
+pickup absorption, tooltip lines) is re-proven in game at pin 11cd443."*
+
 ## Next slice
 
-The unit's UUID and the advanced-tooltip `ID:` line, the one tooltip row this
-slice recorded as not-carried: upstream mints a per-unit UUID (`PSU_UUID`,
-`StorageManager`) and shows its first 8 characters under advanced tooltips
-(F3+H). The slice would register a `pocketstorage:uuid` component, mint it on
-craft/give/upgrade, and append the `ID:` line from the global
-`Hooks::item_tooltip`, which unlike `ItemPart::tooltip` carries the `advanced`
-flag (gate that event's line position against the components' lines first).
-It fits the machines tier: the UUID is carried item state, like
-`pocketstorage:contents`. In-game assertion: read a unit's stored UUID from
-`ctl inventory` (its exact first 8 characters), enable advanced tooltips,
-hover the unit slot and screenshot — the read-opened PNG must show
-`ID: <those 8 characters>`, a plain diamond must show none, and a
-`TOOLTIP_SELFTEST`-style flip of the expected prefix must exit 1.
+The by-UUID commands, the consumer upstream's `StorageManager` exists for
+(`commands/Open.java`, `List.java`, `Recover.java`): `/psu open <uuid>`
+opens a carried unit by its UUID instead of only the held one — the gap
+line is the coverage row above ("by-UUID commands … not ported — no world
+unit registry"). It fits the machines tier: the UUID is carried item state
+on the stack, so the search is over the player's own inventory, and
+opening by UUID is the same menu the held-unit path already proves.
+In-game assertion: carry two units with different parsed UUIDs (from
+`ctl inventory`), type `/psu open <second unit's full uuid>` via
+`ctl chat`, and the opened menu's parsed title/slots must be the second
+unit's exact totals (distinct from the held unit's), while an unknown
+UUID is refused with the parsed refusal line and no menu. `/psu recover`
+of a unit nobody carries stays blocked(no world unit registry) unless a
+registry slice is wanted first.
