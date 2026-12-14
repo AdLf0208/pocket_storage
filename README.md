@@ -21,6 +21,7 @@ part of the built `.hmod`.
 | `/psu list` | the held unit's slots and counts |
 | `/psu put <item> [n]` | move n (1) plain items from your inventory into the held unit |
 | **right-click** the unit, or `/psu open` | open the unit's menu: its slots shown (counts capped at a stack in the view; the title and the unit keep the exact numbers), click to take one stack out or put the cursor stack in |
+| `/psu open <uuid>` | open the carried unit with that UUID (an unknown UUID is refused) |
 | `/psu help` | the usage text |
 | **craft** iron + piston + redstone + chest | one tier-1 unit (the jar's own 3×3) |
 | **craft** a unit in a tier's upgrade pattern | the next tier, holding everything the old unit held (gold → tier 2, diamond → tier 3, nether star → tier 4) |

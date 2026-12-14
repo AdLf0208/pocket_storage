@@ -756,6 +756,9 @@ pub enum Action {
     List,
     /// Open the held unit's menu (upstream's `/psu open`).
     Open,
+    /// Open the carried unit whose UUID is `uuid` (upstream's `/psu open <uuid>`,
+    /// narrowed to the caller's own inventory: this port has no world registry).
+    OpenByUuid { uuid: String },
     /// The usage text.
     Help,
     /// Another mod's command, or one this port does not have.
@@ -764,6 +767,28 @@ pub enum Action {
 
 /// The command's root word.
 pub const ROOT: &str = "psu";
+
+/// Upstream's refusal for a UUID that names no known unit
+/// (`pocketstorage.util.invalid_uuid`): no carried unit answers it, so no
+/// menu opens.
+pub const UNKNOWN_UUID: &str = "Unknown UUID";
+
+/// The inventory slot of the carried unit whose UUID is `requested`, if the
+/// caller carries one: `carried` is the player's units as `(inventory slot,
+/// uuid)` pairs (a unit that has not minted yet carries `None` and answers
+/// nothing). Upstream looks the UUID up in its world `StorageManager`; this
+/// port's contents ride the stack, so the search is the caller's own
+/// inventory — the carried minimum of `/psu open <uuid>`.
+#[must_use]
+pub fn slot_for_carried_uuid(requested: &str, carried: &[(u32, Option<&str>)]) -> Option<u32> {
+    if !is_uuid(requested) {
+        return None;
+    }
+    carried
+        .iter()
+        .find(|(_, uuid)| *uuid == Some(requested))
+        .map(|(slot, _)| *slot)
+}
 
 /// Reads one command line, with or without the leading slash the player types.
 #[must_use]
@@ -794,7 +819,13 @@ pub fn parse(line: &str) -> Action {
                 count,
             }
         }
-        Some("open") => Action::Open,
+        Some("open") => match words.next() {
+            None => Action::Open,
+            Some(uuid) if words.next().is_none() => Action::OpenByUuid {
+                uuid: uuid.to_owned(),
+            },
+            Some(_) => Action::Unknown,
+        },
         Some("help") | None => Action::Help,
         Some(_) => Action::Unknown,
     }
@@ -1190,6 +1221,51 @@ mod tests {
             Action::Open,
             "the upstream open command opens the held unit's menu"
         );
+    }
+
+    #[test]
+    fn an_open_by_uuid_reads_the_uuid_and_looks_up_only_carried_units() {
+        let first = "0022f30c-2ac1-4ef8-b028-39dfb19a7f04";
+        let second = "0022f248-99b4-41f7-a520-17e155cd06e1";
+        assert_eq!(
+            parse(&format!("psu open {second}")),
+            Action::OpenByUuid {
+                uuid: second.to_owned()
+            },
+            "an open with one argument names the unit by its uuid"
+        );
+        assert_eq!(
+            parse(&format!("psu open {second} extra")),
+            Action::Unknown,
+            "an open with two arguments is not a usage"
+        );
+        let carried: [(u32, Option<&str>); 3] = [(0, Some(first)), (2, Some(second)), (3, None)];
+        assert_eq!(
+            slot_for_carried_uuid(second, &carried),
+            Some(2),
+            "the second carried unit answers its own uuid, not the held first unit's slot"
+        );
+        assert_eq!(
+            slot_for_carried_uuid(first, &carried),
+            Some(0),
+            "the first carried unit answers its own uuid"
+        );
+        assert_eq!(
+            slot_for_carried_uuid("11111111-2222-4333-8444-555555555555", &carried),
+            None,
+            "a well-formed uuid no carried unit holds matches nothing"
+        );
+        assert_eq!(
+            slot_for_carried_uuid("not-a-uuid", &carried),
+            None,
+            "a malformed uuid matches nothing (the caller refuses it as unknown)"
+        );
+        assert_eq!(
+            slot_for_carried_uuid(second, &[]),
+            None,
+            "with nothing carried, even a well-formed uuid opens nothing"
+        );
+        assert_eq!(UNKNOWN_UUID, "Unknown UUID", "upstream's refusal line");
     }
 
     #[test]

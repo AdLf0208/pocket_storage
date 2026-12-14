@@ -1,11 +1,11 @@
-# Package receipt — pocketstorage 0.2.9
+# Package receipt — pocketstorage 0.2.10
 
 | field | value |
 |---|---|
-| version | `0.2.9` |
+| version | `0.2.10` |
 | file | `pocketstorage.hmod` |
-| bytes | 56,466 |
-| sha256 | `76ea82b5cda761a499a10b9919a432494dd7c406ed534aadafad99dd6db84a15` |
+| bytes | 57,841 |
+| sha256 | `e45254c24fc7a027ef21ff6e9ba04c9a149d0f6839acb4cea8893e6e8137f6a2` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |

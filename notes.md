@@ -1158,19 +1158,158 @@ and every upgrade result carries the source unit's UUID unchanged. All
 earlier behaviour (tiers, upgrades, gestures, locked containers, menu,
 pickup absorption, tooltip lines) is re-proven in game at pin 11cd443."*
 
+## By-UUID `/psu open <uuid>` (2026-12-14)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.10**,
+`pocketstorage.hmod` **57,841 B**
+`e45254c24fc7a027ef21ff6e9ba04c9a149d0f6839acb4cea8893e6e8137f6a2`, 33 entries
+(was 0.2.9, 56,466 B, `76ea82b5…4a15`). Held, not published by this slice
+(0.2.9 was just published as PR #2094; the orchestrator appends via the publisher).
+
+### Gate first, per part (`evidence/pocketstorage/byuuid-11cd443/gate-byuuid.txt`)
+
+Slot status first: 5/5 running, 17 waiting, no pocketstorage lease or waiter —
+nothing to adopt. BUILD_LOCAL unset forwarded FIRST per step for
+unit/fmt/clippy/build/check/fits; launcher + e2e scoped-local
+`BUILD_LOCAL=1` (`--offscreen` legs; launcher-lock retry precedent from the
+tooltip slice — no retry was needed this slice, the launcher build was green
+first try).
+
+Upstream (`commands/Open.java` @7257f80, clone re-read for this gate):
+permission 1 (`.requires(cs -> cs.hasPermission(1))`), `UUID` string argument,
+`UUID.fromString` failure returns 0 silently, world `StorageManager` lookup,
+menu title = tier-name literal (`Component.literal(psu.getTier().name)`, e.g.
+"Tier 1") over the registry unit's handler, unknown uuid refused with
+`pocketstorage.util.invalid_uuid` = "Unknown UUID". The use-item opener
+(`PocketStorageUnit.openGUI`) titles its menu with the stack's hover name
+instead — upstream's two openers differ; this port's single readout title
+(`pocketstorage:psu_1: 1 of 8 kinds, 7 items`) is kept for every opener as
+recorded at phase K.
+
+| Part | Verdict |
+|---|---|
+| command UUID arg parse | **shipped** — pin usage `psu open [uuid:word]`: `word` (letters/digits/`_-.+`) carries a canonical UUID as `CommandArgumentValue::String`; the runtime's `slot_for_carried_uuid` is the pure match (canonical via `is_uuid`, exact against carried uuids) |
+| permission | `Command::op(usage, 1)` exists at the pin; upstream's level 1 gates opening *any* world-registered unit. The carried minimum only opens the caller's own inventory — same reach as use-item and the existing level-0 held `/psu open` — so the usage stays level 0 (deviation recorded) |
+| carried-stack scan | **shipped** — `PlayerRef::inventory_slots` (already used by `/psu put` and pickup), each unit stack's `pocketstorage:uuid` read; a not-yet-minted unit answers nothing |
+| `open_menu` | **shipped, reused verbatim** — `open_unit_menu` with the matched carried slot; the window binding makes menu clicks act on that unit, not the held one |
+| unknown/malformed refusal | **shipped** — `tell` "Unknown UUID" (upstream's lang text) and no menu. Deviation: upstream returns silently on an unparseable string; any non-matching string (malformed or unknown) answers "Unknown UUID" here |
+| `/psu recover <uuid>`, by-UUID `list` | blocked(no world unit registry) — **unchanged, not attempted** (contents ride the stack; there is no cross-player registry to recover from) |
+| upstream root/alias (`pocketstorage`/`ps`) and suggestions | port root stays `/psu` (slice-1 deviation); no suggestion surface at the pin for a word argument |
+
+### What it adds
+
+- **`Action::OpenByUuid { uuid }`** (`src/runtime.rs`): `parse` reads
+  `psu open <uuid>` (two arguments is `Unknown`), and
+  `slot_for_carried_uuid(requested, carried)` returns the inventory slot of
+  the carried unit whose UUID matches exactly — `None` for an unknown,
+  malformed or uncarried UUID.
+- **Glue** (`src/lib.rs`): the usage becomes `psu open [uuid:word]` (the
+  no-arg held open keeps working), `action_of` reads the typed string, and
+  `open_carried_menu` scans the player's inventory, applies the pure match
+  and opens that unit through the phase-K `open_unit_menu` path. No match
+  answers `Unknown UUID` and opens nothing. `/psu help` gained the new line.
+
+### TDD (red first)
+
+`byuuid-11cd443/sdk-byuuid-test-red.log`: the by-UUID tests written before
+the rule existed — `cargo test` failed to compile (7 errors:
+`OpenByUuid`, `slot_for_carried_uuid`, `UNKNOWN_UUID` not found),
+`EXIT:101`. Green after: **46 passed** (45 carried + 1 by-UUID, covering the
+parse, second-unit match, first-unit match, unknown, malformed, empty
+inventory and the refusal text), `sdk-test-final.log`.
+
+### Ladder (`byuuid-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test-final.log` — 46 passed, `EXIT:0` |
+| fmt | forwarded `--check` diffs (3 spots) applied, then forwarded `--check` clean (`sdk-fmt2.log`, `EXIT:0`) |
+| clippy | one needless-borrow in the new lookup fixed; `-D warnings` `EXIT:0`, 0 warnings (`sdk-clippy2.log`) |
+| build ×2 | byte-identical, `e45254c2…6a2` both, 57,841 B (`sdk-build1.log`/`sdk-build2.log`) |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 57,841 B, `CHECK_EXIT:0` (`sdk-check-fits2.log`) |
+| fits | `11cd443  made for`, `FITS_EXIT:0` — **forwarded** |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | `launcher-build.log` — `native-11cd443-38a3d402222c built`, `Compiling pocketstorage (1 of 1)`, 0.2.10. Scoped-local (`BUILD_LOCAL=1`): the legs launch `--offscreen`; no launcher-lock retry was needed |
+
+### In game (fresh logs; canonical logs untouched, copies in `pocketstorage-e2e/`)
+
+`byuuid-11cd443/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L, M, N,
+O, I, J in one run. Phase O verbatim:
+
+```
+first unit uuid (parsed): 000ebb3e-08a8-44f6-8a39-d79c2b358b2f
+second unit uuid (parsed): 000eba7a-779b-47f4-bf31-a19c2e0e999e
+two carried units: 000ebb3e-… (10 diamonds) and 000eba7a-… (7 cobblestone), distinct parsed
+by-uuid menu screen: {"screen":"container","title":["pocketstorage:psu_1: 1 of 8 kinds, 7 items"],"rows":[{"slot":300,"item":"minecraft:cobblestone","count":7}]}
+the by-uuid menu is the second unit's (title and 7-cobblestone slot exact); the held first unit still holds its 10 diamonds parsed exact
+refusal (parsed): Unknown UUID
+screen after the refusal: {"screen":"playing"}
+byuuid PASS: /psu open <second uuid> opened the second unit's menu (parsed title '1 of 8 kinds, 7 items' and its 7-cobblestone slot exact while the held first unit's 10 diamonds stayed parsed untouched), and the unknown uuid was refused with the parsed 'Unknown UUID' line and no menu
+```
+
+Vision: `byuuid-11cd443/byuuid-menu-screen.png` (read back after the run)
+shows the chest screen titled `pocketstorage:psu_1: 1 of 8 kinds, 7 items`
+with a cobblestone stack showing 7 in the first slot and the two units in
+the player hotbar below — agreeing with the parsed title/slots above.
+`menu-screen.png` (phase K) shows the `2 of 8 kinds, 265 items` title with
+the 64-capped diamond and 10-cobblestone slots, also agreeing. No
+disagreement between vision and the parsed verdicts.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, M, N, O, I, J) |
+| byuuid selftest | `e2e-byuuid-selftest.log` (`BYUUID_SELFTEST=1`) | FAIL + `EXIT:1` at O (flipped 999-items total) |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K |
+| pickup selftest | `e2e-pickup-selftest.log` (`PICKUP_SELFTEST=1`) | FAIL + `EXIT:1` at L |
+| tooltip selftest | `e2e-tooltip-selftest.log` (`TOOLTIP_SELFTEST=1`) | FAIL + `EXIT:1` at M |
+| uuid selftest | `e2e-uuid-selftest.log` (`UUID_SELFTEST=1`) | FAIL + `EXIT:1` at N |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control-11cd443.log` (`CONTROL=1`) | control leg: unmodded game knows no unit id, then the full run PASS + `EXIT:0` |
+
+Copies in `evidence/pocketstorage-e2e/` as `e2e-launcher-11cd443-byuuid*.log`;
+the canonical logs are untouched. The first `UUID_SELFTEST` attempt timed out
+waiting for a slot (`EXIT:75`, deep queue) and was re-run with
+`BUILD_WAIT_MAX=21600` to the FAIL + `EXIT:1` above; no code changed between them. `fail()`'s verdict-in-tail restatement is
+preserved and visible in every FAIL leg.
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| by-UUID open of a carried unit | **tested** — phase O: two carried units with distinct parsed UUIDs (from `ctl inventory` components) and distinct exact contents (10 diamonds / 7 cobblestone); holding the first, `ctl chat "/psu open <second uuid>"` opens a container menu whose parsed title (`1 of 8 kinds, 7 items`) and slot (300: cobblestone ×7, no diamond) are the second unit's, the first unit's 10 diamonds parsed untouched after close, by-UUID menu screenshot read-opened agreeing |
+| unknown-UUID refusal | **tested** — phase O: a well-formed UUID no carried unit holds is refused with the parsed `Unknown UUID` chat line and `ctl screen` stays `playing` (no menu) |
+| `/psu recover <uuid>` (uncarried unit) | blocked(no world unit registry) — **unchanged, not attempted** |
+| by-UUID `list`, upstream root/alias/suggestions | not ported — same registry gap / slice-1 root deviation |
+| pickup-handler Pre route | blocked(ItemEntityRef::stack in item_picked_up for host player) — **unchanged, not retried** |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99) — **unchanged, not retried** |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) — **unchanged, not retried** |
+| `prepare_item_craft` mint | blocked(prepare_item_craft result not exposed) — **unchanged, not retried** |
+| everything else (tiers, recipes, gestures, lock, menu, pickup, tooltip, UUID, drop/relaunch) | tested — phases A–N, I, J in the same run, unchanged from the UUID slice |
+
+**Changelog for the resubmission** (verbatim): *"0.2.10 adds the by-UUID
+open: `/psu open <uuid>` opens a carried unit by its UUID — the menu over
+that unit's exact contents, not the held unit's — and an unknown UUID is
+refused with Unknown UUID and no menu. All earlier behaviour (tiers,
+upgrades, gestures, locked containers, menu, pickup absorption, tooltip
+lines, unit UUIDs) is re-proven in game at pin 11cd443."*
+
 ## Next slice
 
-The by-UUID commands, the consumer upstream's `StorageManager` exists for
-(`commands/Open.java`, `List.java`, `Recover.java`): `/psu open <uuid>`
-opens a carried unit by its UUID instead of only the held one — the gap
-line is the coverage row above ("by-UUID commands … not ported — no world
-unit registry"). It fits the machines tier: the UUID is carried item state
-on the stack, so the search is over the player's own inventory, and
-opening by UUID is the same menu the held-unit path already proves.
-In-game assertion: carry two units with different parsed UUIDs (from
-`ctl inventory`), type `/psu open <second unit's full uuid>` via
-`ctl chat`, and the opened menu's parsed title/slots must be the second
-unit's exact totals (distinct from the held unit's), while an unknown
-UUID is refused with the parsed refusal line and no menu. `/psu recover`
-of a unit nobody carries stays blocked(no world unit registry) unless a
-registry slice is wanted first.
+By-UUID menu clicks and `/psu list <uuid>` for carried units: phase O proves
+a by-UUID-opened menu *shows* the second unit, but no click has yet moved its
+contents — the gap line is this slice's coverage ("by-UUID open of a carried
+unit tested" for the view; clicks through that window are bound by the same
+`OPEN_MENUS` slot record but unproven in game). It fits the machines tier:
+the binding already exists, so the slice is proof plus the list readout over
+the same carried scan. In-game assertion: hold unit A (10 diamonds), open
+unit B (7 cobblestone) with `ctl chat "/psu open <B uuid>"`, click B's
+cobblestone slot to withdraw onto the cursor and assert B's parsed component
+drops by exactly that stack and A's parsed component is untouched; then
+`/psu list <B uuid>` via `ctl chat` answers B's exact parsed totals and an
+unknown UUID is refused with the parsed refusal. `/psu recover` of a unit
+nobody carries stays blocked(no world unit registry) unless a registry slice
+is wanted first.

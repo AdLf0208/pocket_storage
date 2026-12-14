@@ -13,7 +13,8 @@
 //! kind into it (upstream's `giveItems` rule); sneak + left-click a container
 //! withdraws the kinds the unit already holds (upstream's `takeItems` rule).
 //! Plain right-click (upstream's `PSUGui` use) and `/psu open` open the unit's
-//! menu: its slots shown in a chest-shaped view, a click depositing from or
+//! menu — `/psu open <uuid>` the carried unit with that UUID instead of the
+//! held one: its slots shown in a chest-shaped view, a click depositing from or
 //! withdrawing to the cursor one stack at a time against the same component.
 //! `/psu put|list` remain the command path beside the menu.
 //! `notes.md` records how each retired `.hnmod` helper maps onto this file.
@@ -33,8 +34,9 @@ use mod_api::{
 
 use crate::runtime::{
     Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
-    UUID_COMPONENT, advanced_id_line, container_allows_transfer, id_line_insert_index, is_unit,
-    is_uuid, menu_click_plan, menu_rows, tier_of, tooltip_lines, uuid_or_mint,
+    UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
+    id_line_insert_index, is_unit, is_uuid, menu_click_plan, menu_rows, slot_for_carried_uuid,
+    tier_of, tooltip_lines, uuid_or_mint,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -56,10 +58,11 @@ const KEY_ITEM: &str = "id";
 const KEY_COUNT: &str = "count";
 
 /// The usage text.
-const HELP: [&str; 4] = [
+const HELP: [&str; 5] = [
     "/psu list            the held unit's slots and counts",
     "/psu put <item> [n]  move n (1) plain items from your inventory in",
     "/psu open            open the held unit's menu",
+    "/psu open <uuid>     open a carried unit's menu by its UUID",
     "/psu help            this text",
 ];
 
@@ -235,12 +238,12 @@ impl Hooks for Mod {
         }
     }
 
-    /// Declares `/psu list|put|help`: the screen's insert/read half, for the slice.
+    /// Declares `/psu list|put|open|help`: the screen's insert/read half, for the slice.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         for usage in [
             "psu list",
             "psu put <item:item> [count:integer]",
-            "psu open",
+            "psu open [uuid:word]",
             "psu help",
         ] {
             event.commands.push(Command::new(usage));
@@ -270,6 +273,13 @@ impl Hooks for Mod {
                     Vec::new()
                 } else {
                     vec!["Hold a Pocket Storage Unit first.".to_owned()]
+                }
+            }
+            Action::OpenByUuid { uuid } => {
+                if open_carried_menu(host, player, &uuid) {
+                    Vec::new()
+                } else {
+                    vec![UNKNOWN_UUID.to_owned()]
                 }
             }
             Action::Unknown => return Flow::Continue,
@@ -689,7 +699,13 @@ fn entry_from_tag(tag: &Tag) -> Option<(usize, Entry)> {
 fn action_of(invocation: &CommandInvocation, host: &dyn mod_api::Host) -> Option<Action> {
     match invocation.literals.get(1).map(String::as_str) {
         Some("list") => Some(Action::List),
-        Some("open") => Some(Action::Open),
+        Some("open") => match invocation.argument("uuid") {
+            None => Some(Action::Open),
+            Some(CommandArgumentValue::String(uuid)) => {
+                Some(Action::OpenByUuid { uuid: uuid.clone() })
+            }
+            Some(_) => None,
+        },
         Some("help") | None => Some(Action::Help),
         Some("put") => {
             let item = match invocation.argument("item")? {
@@ -997,6 +1013,36 @@ impl ItemPart for UnitItem {
         };
         open_unit_menu(host, player, slot, event.stack).then_some(InteractionResult::Success)
     }
+}
+
+/// `/psu open <uuid>`: the menu of the carried unit with that UUID
+/// (upstream's by-UUID open, narrowed to the caller's own inventory — this
+/// port has no world `StorageManager`, so a unit nobody carries is simply
+/// unknown). The scan reads every inventory slot's unit UUID; the pure
+/// match decides the slot, and the menu opens exactly as the held unit's
+/// does, bound to that slot so its clicks move that unit's contents.
+fn open_carried_menu(host: &mut dyn ServerHost, player: PlayerRef, requested: &str) -> bool {
+    let Some(slots) = player.inventory_slots(&*host) else {
+        return false;
+    };
+    let carried: Vec<(u32, Option<String>)> = slots
+        .iter()
+        .filter_map(|(slot, stack)| {
+            tier_of(&stack.item().id(&*host))?;
+            Some((*slot, stack.get(&UuidComponent)))
+        })
+        .collect();
+    let visible: Vec<(u32, Option<&str>)> = carried
+        .iter()
+        .map(|(slot, uuid)| (*slot, uuid.as_deref()))
+        .collect();
+    let Some(slot) = slot_for_carried_uuid(requested, &visible) else {
+        return false;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, slot) else {
+        return false;
+    };
+    open_unit_menu(host, player, slot, &stack)
 }
 
 /// `/psu open`: the menu of the unit in the main hand.
