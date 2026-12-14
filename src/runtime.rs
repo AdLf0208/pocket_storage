@@ -593,6 +593,46 @@ impl Contents {
     }
 }
 
+/// What refreshing the still-open menu's title after a click move means. The
+/// pin's whole-contents refresh (`menu_set_items`) keeps the opened title, so
+/// a move that changed the totals can only re-title by re-opening the menu in
+/// place under the post-move readout — and that re-open server-closes the old
+/// window, whose close puts the cursor stack back into the inventory unless
+/// the glue lifts it off the old cursor and restores it onto the new one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TitleRefresh {
+    /// Re-open in place under `title` (the unit's post-move readout), with a
+    /// carried stack that fits its item's max stack size riding across.
+    ReopenInPlace {
+        /// The title the re-opened menu carries.
+        title: String,
+    },
+    /// Keep the opened title this click (the slots still refresh): the
+    /// carried stack cannot ride a re-open, so the pre-move title stands
+    /// until the next open rather than risk the carried items.
+    KeepTitle,
+}
+
+/// The title refresh for `contents` after a click move, given the carried
+/// stack as `(count, its item's max stack size)` — `None` when the cursor is
+/// empty. A moved click whose carried stack fits a fresh cursor (the shape
+/// every withdraw and deposit makes) re-opens in place; anything else keeps
+/// the title.
+#[must_use]
+pub fn title_refresh(contents: &Contents, carried: Option<(u32, u32)>) -> TitleRefresh {
+    let rides_along = match carried {
+        None => true,
+        Some((count, max_stack)) => count > 0 && count <= max_stack.max(1),
+    };
+    if rides_along {
+        TitleRefresh::ReopenInPlace {
+            title: contents.menu_title(),
+        }
+    } else {
+        TitleRefresh::KeepTitle
+    }
+}
+
 /// One cell of an upgrade recipe's 3×3 pattern: nothing, an item, or an item tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatternCell {
@@ -1684,6 +1724,51 @@ mod tests {
             Contents::new(TIER2).menu_title(),
             "pocketstorage:psu_2: 0 of 16 kinds, 0 items"
         );
+    }
+
+    #[test]
+    fn title_refresh_after_a_withdraw_names_the_new_totals_and_the_carried_stack_rides_along() {
+        // The by-UUID click shape: B held 7 cobblestone + 5 dirt; the click
+        // withdrew the cobblestone stack onto the cursor, leaving dirt only.
+        // The still-open menu must re-title in place to the post-move totals,
+        // and the carried 7-stack (max 64) fits a fresh cursor, so it rides.
+        let after_withdraw = contents(TIER1, &[(1, "minecraft:dirt", 5)]);
+        assert_eq!(
+            title_refresh(&after_withdraw, Some((7, 64))),
+            TitleRefresh::ReopenInPlace {
+                title: "pocketstorage:psu_1: 1 of 8 kinds, 5 items".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn title_refresh_after_a_deposit_names_the_restored_totals_with_no_carried_stack() {
+        // Clicking the withdrawn stack back in empties the cursor; the title
+        // refreshes to the restored totals with nothing to carry across.
+        let after_deposit = contents(
+            TIER1,
+            &[(0, "minecraft:cobblestone", 7), (1, "minecraft:dirt", 5)],
+        );
+        assert_eq!(
+            title_refresh(&after_deposit, None),
+            TitleRefresh::ReopenInPlace {
+                title: "pocketstorage:psu_1: 2 of 8 kinds, 12 items".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn title_refresh_keeps_the_title_when_the_carried_stack_cannot_ride_along() {
+        // A carried stack above its item's max can never land on the fresh
+        // cursor a re-open starts with, and an empty "stack" is no stack:
+        // both keep the old title (the menu_set_items fallback) rather than
+        // risk the carried items.
+        let unit = contents(TIER1, &[(0, "minecraft:diamond", 10)]);
+        assert_eq!(
+            title_refresh(&unit, Some((65, 64))),
+            TitleRefresh::KeepTitle
+        );
+        assert_eq!(title_refresh(&unit, Some((0, 64))), TitleRefresh::KeepTitle);
     }
 
     #[test]

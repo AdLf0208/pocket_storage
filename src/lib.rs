@@ -34,9 +34,9 @@ use mod_api::{
 
 use crate::runtime::{
     Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
-    UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
+    TitleRefresh, UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
     id_line_insert_index, is_unit, is_uuid, menu_click_plan, menu_rows, slot_for_carried_uuid,
-    tier_of, tooltip_lines, uuid_or_mint,
+    tier_of, title_refresh, tooltip_lines, uuid_or_mint,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -781,7 +781,7 @@ fn direction_of(face: [i32; 3]) -> Direction {
 /// 255..1,048,575 counts, so the shipped shape is the proven one the pouch
 /// ports use: `open_menu` shows a snapshot view, `menu_clicked` executes each
 /// click against the authoritative `pocketstorage:contents` component, and
-/// `menu_set_items` refreshes the view. A slot's shown count is capped at the
+/// `refresh_menu` refreshes the view under the post-move title. A slot's shown count is capped at the
 /// item's stack size — the engine conversion refuses a larger count
 /// (`StackWriteError::CountExceeded`) — while the title and the component
 /// carry the exact numbers.
@@ -1142,9 +1142,122 @@ fn menu_items(host: &dyn Host, contents: &Contents) -> Vec<Option<ItemStack>> {
         .collect()
 }
 
-/// Replaces what the open menu shows after a click moved items.
-fn refresh_menu(host: &mut dyn ServerHost, uuid: u128, window: i32, contents: &Contents) {
-    let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+/// Refreshes what the open menu shows after a click moved items, title
+/// included. `menu_set_items` alone leaves the opened title standing (the
+/// pin's whole-contents form keeps "the title, the cursor and the screen"),
+/// so a move that changed the totals re-opens the menu in place under the
+/// post-move title: `MenuReplace::InPlace` keeps the client's screen and
+/// mouse while the server closes the old window and opens the new one. That
+/// close would put the cursor stack back into the inventory, so a carried
+/// stack is lifted off the old cursor first and put onto the new menu's
+/// cursor after; the window row is re-recorded for the new window (the old
+/// window's `menu_closed` forgets only the old row, keyed by window). When
+/// the carried stack cannot ride along ([`title_refresh`] decides), or a
+/// step is refused, the slots refresh alone and nothing carried is lost.
+fn refresh_menu(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    window: i32,
+    inv_slot: u32,
+    tier: Tier,
+    contents: &Contents,
+) {
+    let old_menu = host.menu(uuid, window);
+    let carried = old_menu
+        .as_ref()
+        .and_then(|menu| menu.carried(&*host).flatten());
+    let carried_shape = carried.as_ref().map(|stack| {
+        let max_stack = host.max_stack_size(stack.item()).unwrap_or(64);
+        (stack.count(), max_stack)
+    });
+    let TitleRefresh::ReopenInPlace { title } = title_refresh(contents, carried_shape) else {
+        let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+        return;
+    };
+    // Lift the carried stack off the old cursor, or the re-open's close
+    // returns it to the inventory. A short lift puts what moved straight
+    // back and keeps the old title instead.
+    if let (Some(menu), Some(stack)) = (old_menu, carried.as_ref()) {
+        let place = menu.cursor();
+        let resource = ItemResource::of(stack);
+        let count = stack.count();
+        let lifted = host
+            .transaction(|host, tx| Ok::<u32, ()>(place.extract(host, tx, &resource, count)))
+            .unwrap_or(0);
+        if lifted != count {
+            if lifted > 0 {
+                let _ = host.transaction(|host, tx| {
+                    Ok::<u32, ()>(place.insert(host, tx, &resource, lifted))
+                });
+            }
+            let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+            return;
+        }
+    }
+    let opened = host.open_menu(
+        uuid,
+        menu_rows(tier.slots),
+        Text::literal(title),
+        menu_items(&*host, contents),
+        MenuReplace::InPlace,
+    );
+    let Ok(Some(new_window)) = opened else {
+        forget_open(uuid, window);
+        if let Some(stack) = &carried {
+            stash_into_inventory(host, uuid, stack, stack.count());
+        }
+        return;
+    };
+    forget_open(uuid, window);
+    record_open(uuid, new_window, inv_slot);
+    if let Some(stack) = &carried {
+        let count = stack.count();
+        let resource = ItemResource::of(stack);
+        let restored = host
+            .menu(uuid, new_window)
+            .map(|menu| {
+                let place = menu.cursor();
+                host.transaction(|host, tx| Ok::<u32, ()>(place.insert(host, tx, &resource, count)))
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if restored < count {
+            stash_into_inventory(host, uuid, stack, count - restored);
+        }
+    }
+    // The open packet already carried the pre-restore (empty) cursor, and a
+    // native menu's tick sync does not re-send the cursor on its own, so
+    // re-send the whole contents once: the full-content packet is the one
+    // that carries the restored stack to the client's screen.
+    let _ = host.menu_set_items(uuid, new_window, menu_items(&*host, contents));
+}
+
+/// Puts `amount` of `stack` into the player's own inventory slots (the
+/// carried-stack safety net for a refused title refresh: what could not ride
+/// the new cursor lands in the inventory, never nowhere).
+fn stash_into_inventory(host: &mut dyn ServerHost, uuid: u128, stack: &ItemStack, amount: u32) {
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let resource = ItemResource::of(stack);
+    let slots = player.inventory_slots(&*host).unwrap_or_default();
+    let mut left = amount;
+    let _ = host.transaction(|host, tx| {
+        for (slot, _) in &slots {
+            if left == 0 {
+                break;
+            }
+            let Some(place_slot) = take_place_of(*slot) else {
+                continue;
+            };
+            let place = ItemPlace::PlayerSlot {
+                player: uuid,
+                slot: place_slot,
+            };
+            left -= place.insert(host, tx, &resource, left);
+        }
+        Ok::<(), ()>(())
+    });
 }
 
 /// The stack at inventory `slot` (`inventory_slots` numbering), if any.
@@ -1284,7 +1397,7 @@ fn unit_menu_click(
                 });
                 contents.insert(&entry.item, got);
             }
-            refresh_menu(host, uuid, window, &contents);
+            refresh_menu(host, uuid, window, inv_slot, tier, &contents);
         }
         MenuMove::Deposit { amount, .. } => {
             let (Some(carried), Some(item_id)) = (carried, carried_id) else {
@@ -1310,7 +1423,7 @@ fn unit_menu_click(
                 return;
             }
             if write_unit_slot(host, player, inv_slot, &stack, &contents) {
-                refresh_menu(host, uuid, window, &contents);
+                refresh_menu(host, uuid, window, inv_slot, tier, &contents);
             } else {
                 let _ = host.transaction(|host, tx| {
                     Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, put))

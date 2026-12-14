@@ -1,6 +1,6 @@
 id = "pocketstorage"
 name = "Pocket Storage"
-version = "0.2.11"
+version = "0.2.12"
 description = """A port of Pocket Storage for Horizon: a tiered item that carries its own
 inventory. Tier 1 holds 8 kinds of item with up to 255 of each (tiers 2-4 are 16 x 4095,
 32 x 65535 and 64 x 1048575). Sneak + right-click a container deposits all but one of each
@@ -12,7 +12,9 @@ unit already holds puts it straight into that slot, voiding any excess. Holding 
 unit shows its capacity line and both sneak-click hints. Each unit carries its own pocketstorage:uuid (minted on craft, give or first use, kept across upgrades), shown as ID: <first 8> under advanced tooltips. `/psu open <uuid>` opens a
 carried unit by its UUID and clicks in that menu move that unit, not the held
 one; `/psu list <uuid>` reads a carried unit's exact totals by its UUID
-(unknown UUIDs are refused)."""
+(unknown UUIDs are refused). A click that moves items re-titles the
+still-open menu to the new totals, with the carried stack staying on the
+cursor."""
 authors = ["Flanks255", "AdLf0208"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's
@@ -27,5 +29,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

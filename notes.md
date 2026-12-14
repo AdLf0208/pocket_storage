@@ -1439,19 +1439,286 @@ menu and no state change. All earlier behaviour (tiers, upgrades, gestures,
 locked containers, menu, pickup absorption, tooltip lines, unit UUIDs,
 by-UUID open) is re-proven in game at pin 11cd443."*
 
+## Menu title refresh after click moves (2026-12-14)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Pin **`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0`. Package **0.2.12**,
+`pocketstorage.hmod` **60,648 B**
+`3f3017e2cc6f48d38f3de03859bcd5b4bd3d27cef8871bfbea6ea9b95df79bbc`, 33 entries
+(was 0.2.11, 58,490 B, `35d1f8f1…722`). Held, not published by this slice
+(0.2.11 was just published as PR #2126; the orchestrator appends via the
+publisher). Version 0.2.12 verified unused before the bump.
+
+### Gate first, per part (`evidence/pocketstorage/titlerefresh-11cd443/gate-titlerefresh.txt`)
+
+Slot status first: 5/5 running, 5 waiting, no pocketstorage lease or waiter
+and no orphan pocketstorage process — nothing to adopt, no leg duplicated.
+BUILD_LOCAL unset forwarded FIRST per step for unit/fmt/clippy/build/check/
+fits (queue saturated locally, so compiles forward, per the queue-placement
+ruling); launcher + e2e scoped-local `BUILD_LOCAL=1` (`--offscreen` legs).
+`BUILD_WAIT_MAX=21600` was set for slot waits from the start, per the
+by-UUID slices' exit-75 rerun precedent — no exit-75 occurred this slice.
+
+Upstream title semantics (recorded at the by-UUID gate): upstream's menus
+title with a tier-name literal (by-UUID open) or the stack's hover name
+(use-open), never totals, and nothing re-titles on a click. This port's
+title is the exact readout, so refreshing it after a move is the port's own
+recorded deviation to fix ("the title refreshes on the next open", recut
+slice; phase P's post-click screen still titled pre-click totals).
+
+| Part | Verdict |
+|---|---|
+| `ServerHost::open_menu` + `MenuReplace::InPlace` | **present and sufficient**: SDK `host/menus.rs:8-27` and `item/menu.rs:46-60` — InPlace changes title and rows without the client centring the mouse; `hooks/notes.rs:1320` "A title changes only this way" |
+| `menu_set_items` title behaviour | keeps the title by design (`host/menus.rs:43-52`: "the title, the cursor and the screen stay") — the deviation's mechanism, now only the fallback |
+| cursor on re-open | **the load-bearing constraint**: pin `native_menus.rs:85-112` + `lan_actions/menus.rs:424-475` — any re-open server-closes the old window and `guest_carried_back` puts the cursor stack into the inventory. A naive re-open would dump the just-withdrawn stack off the cursor (phase K asserts it there), so the refresh lifts the carried stack off the old cursor first and restores it onto the new menu's cursor |
+| window bookkeeping | new window id per re-open; the old window's `menu_closed` (queued by `container_closed`, dispatched after the click) forgets only the old `(uuid, window)` row, so recording the new window synchronously is safe |
+| title readback | `ctl screen` `.title[]?.text` (harness phases K/P/O; pin `docs/horizon-ctl-commands.md:40`) — parsed exact, still-open |
+| `/psu recover <uuid>` | blocked(no world unit registry) — **unchanged, not attempted** |
+
+### What it adds
+
+- **`runtime::title_refresh`** (`src/runtime.rs`): the pure decision —
+  `ReopenInPlace { title }` with the post-move readout when there is no
+  carried stack or it fits its item's max stack size, else `KeepTitle`
+  (the slot-only refresh stands, the carried items never at risk).
+- **`refresh_menu` rewrite** (`src/lib.rs`): reads the carried stack, asks
+  the plan, lifts the carried stack off the old cursor, re-opens in place
+  (`MenuReplace::InPlace`, post-move title + menu items), records the new
+  window, restores the carried stack onto the new cursor, then re-sends the
+  whole contents once (`menu_set_items`) because the open packet carried
+  the pre-restore empty cursor and a native menu's tick sync does not
+  re-send the cursor alone. Refused steps fall back without losing the
+  carried stack: a short lift goes straight back, a short restore or a
+  refused re-open stashes the remainder into the player's inventory
+  (`stash_into_inventory`).
+- **Harness**: phase K gained still-open title + carried asserts on both
+  clicks; new **phase Q** proves the by-UUID withdraw/deposit titles.
+
+First-attempt trap, recorded: without the final whole-contents re-send,
+the first default leg re-titled correctly (201 items) but read the cursor
+empty — the restore had landed server-side while the client's carried
+came from the open packet. The re-send (the pin's
+`sendAllDataToRemote` form, whose packet includes the carried stack) is
+what carries the restored stack to the screen.
+
+### TDD (red first)
+
+`titlerefresh-11cd443/sdk-titlerefresh-test-red.log`: the three title-refresh
+tests written before the rule existed — `cargo test` failed to compile
+(8 errors: `title_refresh`/`TitleRefresh` not found), `EXIT:101`, forwarded.
+Green after: **50 passed** (47 carried + 3 title-refresh: withdraw-shaped
+carried rides to `1 of 8 kinds, 5 items`, deposit-shaped empty cursor to
+`2 of 8 kinds, 12 items`, over-max/empty carried keeps the title).
+
+### Ladder (`titlerefresh-11cd443/` logs; forwarded first, BUILD_LOCAL unset)
+
+| Step | Result |
+|---|---|
+| unit | `sdk-test.log` — 50 passed, `EXIT:0` (re-confirmed in `sdk-build2-testcontaminated.log`: 50 passed) |
+| fmt | forwarded `--check` diffs (5 spots) applied, then forwarded `--check` clean (`sdk-fmt2.log`, `EXIT:0`) |
+| clippy | `-D warnings` `EXIT:0`, 0 warnings (`sdk-clippy.log`; re-run clean after the trap fix in `sdk-ladder2.log`) |
+| build ×2 | byte-identical pure builds, `3f3017e2…9bbc` both, 60,648 B (`sdk-build1.log`/`sdk-build2.log`). Recorded anomaly: one build run in the same remote session right after `cargo test` produced different bytes (62,957 B, `217bc586…`); superseded by the two consecutive pure builds above, identical |
+| check | `native-mod, format native-1/11cd443…/e59da90…`, 60,648 B, `CHECK_EXIT:0` (`sdk-check-fits.log`) |
+| fits | `11cd443  made for`, `FITS_EXIT:0` — **forwarded** with `--build <pin>` |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect check clean (4 recipes) |
+| launcher build | shared script first refused exit 5 (the 2026-12-14 launcher pin flip to 7ec3f5b/0.2.109; logged at the head of `launcher-build.log`). Retry via the frozen pre-flip copy `ports/_shared/evidence/securitycraft/launcher-game-11cd443.sh` (the in-flight-11cd443 ruling's sanctioned path, SecurityCraft slice 77 precedent), scoped-local: `native-11cd443-7541494a1872 built`, `Compiling pocketstorage (1 of 1)`, 0.2.12 (`launcher-build2.log`) |
+
+### In game (fresh logs; canonical logs untouched, copies in `pocketstorage-e2e/`)
+
+`titlerefresh-11cd443/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L,
+M, N, O, P, Q, I, J in one run. Phase Q verbatim:
+
+```
+second unit restored before the click (parsed): {"pocketstorage:contents":[{count:7,id:"minecraft:cobblestone",slot:0},{count:5,id:"minecraft:dirt",slot:1}],"pocketstorage:uuid":"003836eb-…"}
+title-refresh menu screen: {"screen":"container","title":["pocketstorage:psu_1: 2 of 8 kinds, 12 items"],"rows":[{"slot":300,"item":"minecraft:cobblestone","count":7},{"slot":301,"item":"minecraft:dirt","count":5}]}
+still-open menu after the withdraw click: {"screen":"container","title":["pocketstorage:psu_1: 1 of 8 kinds, 5 items"],"rows":[{"slot":301,"item":"minecraft:dirt","count":5}],"carried":{"count":7,"item":"minecraft:cobblestone"}}
+still-open menu after the deposit click: {"screen":"container","title":["pocketstorage:psu_1: 2 of 8 kinds, 12 items"],"rows":[{"slot":300,"item":"minecraft:cobblestone","count":7},{"slot":301,"item":"minecraft:dirt","count":5}],"carried":null}
+the second unit's parsed component is restored byte-identical: …
+the held first unit's parsed component is byte-identical untouched through phase Q: …
+titlerefresh PASS: …
+```
+
+Phase K gained, verbatim: the still-open title after the withdraw click
+reads `2 of 8 kinds, 201 items` with `minecraft:diamond x64` on the cursor,
+and after the deposit click `2 of 8 kinds, 265 items` — both without
+closing.
+
+Vision (read back after the default run, in `titlerefresh-11cd443/shots/`):
+`titlerefresh-menu-screen.png` shows the still-open chest screen titled
+`pocketstorage:psu_1: 1 of 8 kinds, 5 items` with only the dirt x5 stack in
+the menu slots and the withdrawn cobblestone x7 at the cursor;
+`titlerefresh-deposit-menu.png` shows it titled `2 of 8 kinds, 12 items`
+with cobblestone x7 and dirt x5 back in their slots and the cursor empty.
+`menu-screen.png` (phase K, `2 of 8 kinds, 265 items`, diamond 64-capped +
+cobblestone 10) and `byuuidclicks-menu-screen.png` (phase P, `2 of 8 kinds,
+12 items`) likewise agree with their parsed titles. No vision/parsed
+disagreement.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, M, N, O, P, Q, I, J) |
+| titlerefresh selftest | `e2e-titlerefresh-selftest.log` (`TITLEREFRESH_SELFTEST=1`) | FAIL + `EXIT:1` at Q (flipped 999-items title; actual 5) |
+| selftest | `e2e-selftest.log` (`SELFTEST=1`) | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` (`MENU_SELFTEST=1`) | FAIL + `EXIT:1` at K (191 vs flipped 255) |
+| pickup selftest | `e2e-pickup-selftest.log` (`PICKUP_SELFTEST=1`) | FAIL + `EXIT:1` at L |
+| tooltip selftest | `e2e-tooltip-selftest.log` (`TOOLTIP_SELFTEST=1`) | FAIL + `EXIT:1` at M |
+| uuid selftest | `e2e-uuid-selftest.log` (`UUID_SELFTEST=1`) | FAIL + `EXIT:1` at N |
+| byuuid selftest | `e2e-byuuid-selftest.log` (`BYUUID_SELFTEST=1`) | FAIL + `EXIT:1` at O |
+| byuuidclicks selftest | `e2e-byuuidclicks-selftest.log` (`BYUUIDCLICKS_SELFTEST=1`) | FAIL + `EXIT:1` at P |
+| negative | `e2e-negative.log` (`NEGATIVE=1`) | FAIL + `EXIT:1` at J |
+| control | `e2e-control.log` (`CONTROL=1`) | control leg: unmodded game knows no unit id, then the full run PASS + `EXIT:0` |
+
+Copies in `evidence/pocketstorage-e2e/` as `e2e-launcher-11cd443-titlerefresh*.log`;
+the canonical logs are untouched. `fail()`'s verdict-in-tail restatement is
+preserved and visible in every FAIL leg. One recorded tooling note: the
+shared launcher script now refuses this briefed 11cd443 package (exit 5,
+pin flip); the legs ran through the frozen pre-flip copy above under the
+in-flight ruling, so this package names the retired pin until the
+orchestrator re-cuts it at 7ec3f5b or rules the frozen append publishable
+(SecurityCraft's frozen 0.2.77 was held, not appended, on exactly this
+ground).
+
+### Coverage (updated rows)
+
+| Family | Status |
+|---|---|
+| menu title refresh after a click move | **tested** — phase Q: holding A (10 diamonds parsed), B (7 cobblestone + 5 dirt) opened by UUID, `ctl click-slot` withdraws the cobblestone stack and the still-open parsed title reads `1 of 8 kinds, 5 items` with the stack on the cursor and A's parsed component byte-identical; clicking it back re-titles still-open to `2 of 8 kinds, 12 items`, B's component restored byte-identical, loose cobblestone exact at both ends; phase K's held-unit clicks likewise re-title still-open (201 after withdraw with 64 diamonds carried, 265 after deposit); Q/K/P menu screenshots read-opened agreeing |
+| `/psu recover <uuid>` (uncarried unit) | blocked(no world unit registry) — **unchanged, not attempted** |
+| upstream registry list format | blocked(no world unit registry) — **unchanged** |
+| pickup-handler Pre route | blocked(ItemEntityRef::stack in item_picked_up for host player) — **unchanged, not retried** |
+| menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99) — **unchanged, not retried** |
+| tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) — **unchanged, not retried** |
+| `prepare_item_craft` mint | blocked(prepare_item_craft result not exposed) — **unchanged, not retried** |
+| everything else (tiers, recipes, gestures, lock, menu, pickup, tooltip, UUID, by-UUID open/clicks/list, drop/relaunch) | tested — phases A–P, I, J in the same run, unchanged from the byuuidclicks slice |
+
+**Changelog for the resubmission** (verbatim): *"0.2.12 refreshes the menu
+title after a click moves items: withdrawing or depositing through the
+unit's menu re-titles the still-open window to the new exact totals (the
+withdrawn stack stays on the cursor), so the title no longer shows the
+pre-click counts until the next open. All earlier behaviour (tiers,
+upgrades, gestures, locked containers, menu clicks including by-UUID,
+pickup absorption, tooltip lines, unit UUIDs) is re-proven in game at pin
+11cd443."*
+
+## Recut to pin 7ec3f5b (2026-12-14)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+Pin **`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`** + mixins
+`e59da9094f0c2fdda6c627fe9eff22dec6a906f0` (mixins rev and patch unchanged).
+Package **0.2.12** (version unchanged, still unpublished), `pocketstorage.hmod`
+**60,675 B** `383b4dea9e6817b071b2c09f900dde5c8b1a271e1499a4feb233e175b3c94394`,
+33 entries. Before (frozen): **0.2.12, 60,648 B, `3f3017e2…9bbc` @11cd443**
+(the previous slice's bytes, finished via the frozen pre-flip launcher copy).
+Recut-only: no behaviour change, `src/` untouched (runtime carry-over — the
+new-pin compile and 50 tests pass with zero adaptations).
+
+### Gate first, per part (`evidence/pocketstorage/recut-7ec3f5b/gate-recut.txt`)
+
+Queue check first: local slots 5/5 with 15 waiting, so compiles forward
+(BUILD_LOCAL unset, bare PATH tool); no pocketstorage lease/waiter or orphan
+process to adopt. `BUILD_WAIT_MAX=21600` kept throughout (no exit-75 this
+slice; two local steps waited in-turn behind the deep queue).
+
+| Part | Verdict at 7ec3f5b |
+|---|---|
+| uses census | all **495** frozen uses.json entries present with identical hashes; 0 missing, 0 hash-changed; no hits in the enumerated breaking subset (entity_inside, living_breathe, server_list_ping, scaffolding_collision, GeneralEntityCategory, SceneBlock.light, item_transform) |
+| `open_menu` + `MenuReplace::InPlace` | present, signature and docs verbatim (`sdk/7ec3f5b host/menus.rs:8-27`, `item/menu.rs:53-60`) |
+| `menu_set_items` title semantics | unchanged (title/cursor/screen stay on the whole-contents form) — fallback intact |
+| cursor restore (`guest_carried_back`) | unchanged (pin `lan_actions/menus.rs:442,489`) — lift/restore + whole-contents re-send still necessary and sufficient, re-proven in game below |
+| `/psu recover <uuid>` | blocked(no world unit registry) — unchanged, not attempted |
+
+Recut mechanics (manual: `repin-port.sh` is stale at 11cd443): the
+`horizon =` line in `horizon-mod.toml` 11cd443→7ec3f5b (Cargo.toml carries
+no pin line and is unchanged), stale `.horizon/sdk` deleted so the fetch
+stages 7ec3f5b, `tools/e2e.sh` PIN_BIN folder → `horizon-7ec3f5b`.
+
+### Ladder (`recut-7ec3f5b/` logs)
+
+| Step | Result |
+|---|---|
+| unit | **50 passed** at the new pin — scoped-local AFTER two logged forwarded failures of this exact step (`sdk-test.log`: forwarded SDK absent remotely — the runner's sync excludes `.horizon/`; `sdk-test-local.log` scoped-local green, elevatorid-recut precedent) |
+| fmt + clippy | scoped-local with the test step: fmt `--check` clean (`FMT_EXIT:0`), clippy `-D warnings` clean, 0 warnings (`sdk-ladder-local.log`) |
+| build ×2 | byte-identical `383b4dea…94394` (60,675 B): two consecutive forwarded pure builds (`sdk-build3.log`/`sdk-build4.log`, cmp clean; forwarded build 1 and the local SDK-staging build already matched). Recorded anomaly, root-caused: a stray `Cargo.lock` in the synced tree gets packed (34 entries, 63,334 B, extra `Cargo.lock` — `sdk-build2.log`); builds here delete it first |
+| check | `native-mod, format native-1/7ec3f5b…/e59da90…`, 60,675 B, `CHECK_EXIT:0` — **forwarded** (`sdk-check-fits.log`) |
+| fits | full-hash `7ec3f5b  made for`, `FITS_EXIT:0` — **forwarded** |
+| package gate | `verify-sdk-package.py` 1/1; 26.3 dialect clean (4 recipes) |
+| launcher build | forwarded attempt logged exit 127 (remote relative-path class, `launcher-forwarded.log`); then pin-built override scoped-local (`HORIZON_LAUNCHER_OVERRIDE=…/launcher-pinbuilt-7ec3f5b/horizon-launcher`, override log line present): first attempt exit 10 on a concurrent-build tag race (silentgear's tag won `built_tag`; our `native-7ec3f5b-8a9de816eec5` had built and selected), retry exit 0 via the manifest-match path (`launcher-build.log`). Export verified: `native-mods.json` mods=[pocketstorage 0.2.12 @7ec3f5b…], left_out=[] |
+
+### In game (fresh logs on recut bytes; copies in `pocketstorage-e2e/` as `e2e-launcher-7ec3f5b-recut*.log`)
+
+`recut-7ec3f5b/e2e-default.log`: **PASS + EXIT:0**, phases A–H, K, L, M, N,
+O, P, Q, I, J in one run on the override-built game. Phase Q verbatim:
+
+```
+still-open menu after the withdraw click: {"screen":"container","title":["pocketstorage:psu_1: 1 of 8 kinds, 5 items"],"rows":[{"slot":301,"item":"minecraft:dirt","count":5}],"carried":{"count":7,"item":"minecraft:cobblestone"}}
+still-open menu after the deposit click: {"screen":"container","title":["pocketstorage:psu_1: 2 of 8 kinds, 12 items"],"rows":[{"slot":300,"item":"minecraft:cobblestone","count":7},{"slot":301,"item":"minecraft:dirt","count":5}],"carried":null}
+the second unit's parsed component is restored byte-identical: {…cobblestone 7 slot 0, dirt 5 slot 1…}
+the held first unit's parsed component is byte-identical untouched through phase Q: {…diamond 10 slot 0…}
+titlerefresh PASS: …
+```
+
+Phase K still-open titles: `201 items` after the withdraw (carried diamond
+x64), `265 items` after the deposit — exact, as at 11cd443.
+
+Vision (read back after the default run, in `recut-7ec3f5b/shots/`):
+`titlerefresh-menu-screen.png` titled `pocketstorage:psu_1: 1 of 8 kinds,
+5 items` with dirt x5 only and the cobblestone x7 at the cursor;
+`titlerefresh-deposit-menu.png` titled `2 of 8 kinds, 12 items` with both
+stacks back and the cursor empty; `menu-screen.png` (K, `265 items`) and
+`byuuidclicks-menu-screen.png` (P, `12 items`) likewise agree with their
+parsed titles. No vision/parsed disagreement.
+
+| Leg | Log | Verdict |
+|---|---|---|
+| default | `e2e-default.log` | PASS + `EXIT:0` (A–H, K, L, M, N, O, P, Q, I, J) |
+| titlerefresh selftest | `e2e-titlerefresh-selftest.log` | FAIL + `EXIT:1` at Q (flipped 999; actual 5) |
+| selftest | `e2e-selftest.log` | FAIL + `EXIT:1` at F |
+| menu selftest | `e2e-menu-selftest.log` | FAIL + `EXIT:1` at K |
+| pickup selftest | `e2e-pickup-selftest.log` | FAIL + `EXIT:1` at L |
+| tooltip selftest | `e2e-tooltip-selftest.log` | FAIL + `EXIT:1` at M |
+| uuid selftest | `e2e-uuid-selftest.log` | FAIL + `EXIT:1` at N |
+| byuuid selftest | `e2e-byuuid-selftest.log` | FAIL + `EXIT:1` at O |
+| byuuidclicks selftest | `e2e-byuuidclicks-selftest.log` | FAIL + `EXIT:1` at P |
+| negative | `e2e-negative.log` | FAIL + `EXIT:1` at J |
+| control | `e2e-control.log` (`CONTROL=1`) | control leg: unmodded game knows no unit id, then the full run PASS + `EXIT:0` |
+
+### Coverage (unchanged behaviour, re-proven)
+
+Every row from the titlerefresh coverage table stands, re-proven on the
+recut bytes in the same run: menu title refresh (Q both directions + K),
+by-UUID open/clicks/list (O/P), tiers/upgrades (J), gestures + lock (E–F,I),
+pickup absorption (L), tooltip + UUID ID (M/N), drop/relaunch (G/H).
+Blocked rows unchanged: `/psu recover` and the upstream registry list
+blocked(no world unit registry); pickup Pre route
+blocked(ItemEntityRef::stack in item_picked_up); menu backing
+blocked(MenuSlotPlace::HeldItem capacity 99); tier-4 paging
+blocked(menu paging beyond 6 chest rows); `prepare_item_craft` mint
+blocked(result not exposed).
+
+**Changelog for the resubmission** (verbatim): *"0.2.12 re-cuts the package
+to Horizon 7ec3f5b (mixins unchanged) with no behaviour change: the menu
+title refresh after click moves, by-UUID open/clicks/list, tiers and
+upgrades, gestures, locked containers, pickup absorption, tooltip lines
+and unit UUIDs are all re-proven in game at the new pin."*
+
 ## Next slice
 
-Menu title refresh after a click moves items: the gap line is the recut
-slice's recorded deviation — after a click, `menu_set_items` refreshes the
-slots but "the title refreshes on the next open" (phase K; phase P's
-post-click screen still titles the pre-click totals). It fits the machines
-tier: the click path and the exact-title formatting already exist, so the
-slice is refreshing the open window's title in place (pin
-`open_menu`/`MenuReplace::InPlace` path) plus proof. In-game assertion:
-open unit B (12 items) by UUID while holding A, withdraw its cobblestone
-stack with `ctl click-slot`, and assert the still-open menu's parsed title
-reads `1 of 8 kinds, 5 items` without closing/reopening — and the same for
-a deposit click back — while A's parsed component stays byte-identical;
-a `*_SELFTEST=1` flip of the post-click title fails the leg. `/psu recover`
+Non-pickup menu clicks (quick-move first), after the recut 0.2.12 publishes:
+the gap line is the coverage row "non-pickup menu clicks
+(quick-move/drag/swap/clone/throw) | not ported — gap" carried since the
+recut slice — today every non-pickup-mode click in the unit's menu moves
+nothing (`on_menu_clicked` returns unless mode 0). It fits the machines
+tier: the click path, the pure click plan and the title refresh exist, so
+the slice gates upstream's quick-move semantics first (jar/source), then
+executes the minimum quick-move subset against the same component.
+In-game assertion: open unit B by UUID while holding A, quick-move B's
+cobblestone stack out of the menu with the click mode the upstream
+semantics declare, and assert B's parsed component dropped by exactly
+that stack into the inventory while the still-open parsed title follows
+(the title-refresh path) and A's parsed component stays byte-identical;
+a `*_SELFTEST=1` flip of the post-move total fails the leg. `/psu recover`
 of a unit nobody carries stays blocked(no world unit registry) unless a
 registry slice is wanted first.
