@@ -19,6 +19,7 @@ part of the built `.hmod`.
 | sneak + **right-click** a container | the unit empties into it, **all but one** of each kind (so the slot keeps the kind) |
 | sneak + **left-click** a container | the unit takes back the kinds it already holds, up to each slot's room; the dig is cancelled |
 | `/psu list` | the held unit's slots and counts |
+| `/psu list <uuid>` | a carried unit's slots and counts, by its UUID (an unknown UUID is refused) |
 | `/psu put <item> [n]` | move n (1) plain items from your inventory into the held unit |
 | **right-click** the unit, or `/psu open` | open the unit's menu: its slots shown (counts capped at a stack in the view; the title and the unit keep the exact numbers), click to take one stack out or put the cursor stack in |
 | `/psu open <uuid>` | open the carried unit with that UUID (an unknown UUID is refused) |

@@ -58,8 +58,9 @@ const KEY_ITEM: &str = "id";
 const KEY_COUNT: &str = "count";
 
 /// The usage text.
-const HELP: [&str; 5] = [
+const HELP: [&str; 6] = [
     "/psu list            the held unit's slots and counts",
+    "/psu list <uuid>     a carried unit's slots and counts, by its UUID",
     "/psu put <item> [n]  move n (1) plain items from your inventory in",
     "/psu open            open the held unit's menu",
     "/psu open <uuid>     open a carried unit's menu by its UUID",
@@ -241,7 +242,7 @@ impl Hooks for Mod {
     /// Declares `/psu list|put|open|help`: the screen's insert/read half, for the slice.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         for usage in [
-            "psu list",
+            "psu list [uuid:word]",
             "psu put <item:item> [count:integer]",
             "psu open [uuid:word]",
             "psu help",
@@ -267,6 +268,10 @@ impl Hooks for Mod {
         let lines = match action {
             Action::Help => HELP.iter().map(|line| (*line).to_owned()).collect(),
             Action::List => list_lines(host, player),
+            Action::ListByUuid { uuid } => match list_carried_lines(host, player, &uuid) {
+                Some(lines) => lines,
+                None => vec![UNKNOWN_UUID.to_owned()],
+            },
             Action::Put { item, count } => vec![put(host, player, &item, count)],
             Action::Open => {
                 if open_held_menu(host, player) {
@@ -509,7 +514,26 @@ fn list_lines(host: &mut dyn ServerHost, player: PlayerRef) -> Vec<String> {
     let Some(tier) = tier_of(&stack.item().id(&*host)) else {
         return vec!["The held item is not a Pocket Storage Unit.".to_owned()];
     };
-    let contents = read_contents(&stack, tier);
+    list_lines_of(tier, &read_contents(&stack, tier))
+}
+
+/// `/psu list <uuid>`: the same readout lines for the carried unit whose
+/// UUID is `requested`, or `None` when no carried unit answers it (the
+/// caller refuses that as unknown). Reads only — no stack is written and
+/// no menu is opened, so an unknown uuid changes nothing.
+fn list_carried_lines(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    requested: &str,
+) -> Option<Vec<String>> {
+    let (_slot, stack) = carried_unit_for_uuid(host, player, requested)?;
+    let tier = tier_of(&stack.item().id(&*host))?;
+    Some(list_lines_of(tier, &read_contents(&stack, tier)))
+}
+
+/// One unit's contents as readout lines: its exact kinds and item total,
+/// then one line per filled slot.
+fn list_lines_of(tier: Tier, contents: &Contents) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {} of {} kinds, {} items, {} each at most",
         tier.item,
@@ -698,7 +722,13 @@ fn entry_from_tag(tag: &Tag) -> Option<(usize, Entry)> {
 /// not one of the port's usages.
 fn action_of(invocation: &CommandInvocation, host: &dyn mod_api::Host) -> Option<Action> {
     match invocation.literals.get(1).map(String::as_str) {
-        Some("list") => Some(Action::List),
+        Some("list") => match invocation.argument("uuid") {
+            None => Some(Action::List),
+            Some(CommandArgumentValue::String(uuid)) => {
+                Some(Action::ListByUuid { uuid: uuid.clone() })
+            }
+            Some(_) => None,
+        },
         Some("open") => match invocation.argument("uuid") {
             None => Some(Action::Open),
             Some(CommandArgumentValue::String(uuid)) => {
@@ -1022,9 +1052,22 @@ impl ItemPart for UnitItem {
 /// match decides the slot, and the menu opens exactly as the held unit's
 /// does, bound to that slot so its clicks move that unit's contents.
 fn open_carried_menu(host: &mut dyn ServerHost, player: PlayerRef, requested: &str) -> bool {
-    let Some(slots) = player.inventory_slots(&*host) else {
+    let Some((slot, stack)) = carried_unit_for_uuid(host, player, requested) else {
         return false;
     };
+    open_unit_menu(host, player, slot, &stack)
+}
+
+/// The carried unit whose UUID is `requested`, as its inventory slot and
+/// stack: the one scan both by-UUID commands share. The pure match
+/// decides the slot, so a request naming unit B never resolves to the
+/// held unit A.
+fn carried_unit_for_uuid(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    requested: &str,
+) -> Option<(u32, ItemStack)> {
+    let slots = player.inventory_slots(&*host)?;
     let carried: Vec<(u32, Option<String>)> = slots
         .iter()
         .filter_map(|(slot, stack)| {
@@ -1036,13 +1079,9 @@ fn open_carried_menu(host: &mut dyn ServerHost, player: PlayerRef, requested: &s
         .iter()
         .map(|(slot, uuid)| (*slot, uuid.as_deref()))
         .collect();
-    let Some(slot) = slot_for_carried_uuid(requested, &visible) else {
-        return false;
-    };
-    let Some(stack) = unit_at_slot(&*host, player, slot) else {
-        return false;
-    };
-    open_unit_menu(host, player, slot, &stack)
+    let slot = slot_for_carried_uuid(requested, &visible)?;
+    let stack = unit_at_slot(&*host, player, slot)?;
+    Some((slot, stack))
 }
 
 /// `/psu open`: the menu of the unit in the main hand.

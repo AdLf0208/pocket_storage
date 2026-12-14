@@ -70,6 +70,13 @@
 #     unit's parsed title/slots while the first stays untouched, and an
 #     unknown UUID is refused with the parsed "Unknown UUID" line and no menu.
 #
+#  P  by-UUID menu clicks + `/psu list <uuid>`: holding unit A, a click in
+#     unit B's by-UUID-opened menu withdraws B's cobblestone stack — B's
+#     parsed component drops by exactly that stack while A's parsed
+#     component is byte-identical untouched — then `/psu list <B uuid>`
+#     answers B's exact post-click totals and an unknown UUID is refused
+#     parsed for list with no menu and no state change.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
 # so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
@@ -78,6 +85,7 @@
 # TOOLTIP_SELFTEST=1 flips M's box-size assertion (it must FAIL too).
 # UUID_SELFTEST=1 flips N's expected UUID prefix (it must FAIL too).
 # BYUUID_SELFTEST=1 flips O's expected second-unit total (it must FAIL too).
+# BYUUIDCLICKS_SELFTEST=1 flips P's post-click second-unit total (FAIL too).
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -89,6 +97,7 @@ PICKUP_SELFTEST=${PICKUP_SELFTEST:-0}
 TOOLTIP_SELFTEST=${TOOLTIP_SELFTEST:-0}
 UUID_SELFTEST=${UUID_SELFTEST:-0}
 BYUUID_SELFTEST=${BYUUID_SELFTEST:-0}
+BYUUIDCLICKS_SELFTEST=${BYUUIDCLICKS_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -935,6 +944,125 @@ read_unit
 [ "${S0_COUNT:-}" = "$TOTAL_A" ] || fail "the refusal changed the first unit (${S0_COUNT:-nothing} diamonds), expected $TOTAL_A unchanged"
 echo "byuuid PASS: /psu open <second uuid> opened the second unit's menu (parsed title '1 of 8 kinds, 7 items' and its 7-cobblestone slot exact while the held first unit's 10 diamonds stayed parsed untouched), and the unknown uuid was refused with the parsed 'Unknown UUID' line and no menu"
 
+echo "== P: by-UUID menu clicks move the named unit only, and /psu list <uuid> reads it =="
+# Give the second unit a second kind (5 dirt beside its 7 cobblestone) so a
+# post-click readout is non-trivial: withdrawing its cobblestone stack (7)
+# must leave exactly 1 kind / 5 dirt, and the held first unit's component
+# must stay byte-identical throughout.
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+ctl command "give @s minecraft:dirt 5" >/dev/null
+ctl wait 6 >/dev/null
+say "psu put minecraft:dirt 5"
+ctl wait 12 >/dev/null
+read_unit
+B_BEFORE_TOTAL=$TOTAL
+[ "${S0_ITEM:-}" = "minecraft:cobblestone" ] && [ "${S0_COUNT:-}" = "$TOTAL_B" ] \
+    && [ "${S1_ITEM:-}" = "minecraft:dirt" ] && [ "${S1_COUNT:-}" = 5 ] \
+    && [ "$TOTAL" = 12 ] && [ "$KINDS" = 2 ] \
+    || fail "the second unit before the click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} (total $TOTAL), expected 7 cobblestone + 5 dirt = 12"
+B_COMPONENT_BEFORE=$COMPONENT
+echo "  second unit before the click (parsed): $B_COMPONENT_BEFORE"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:diamond" ] && [ "${S0_COUNT:-}" = "$TOTAL_A" ] && [ "$TOTAL" = "$TOTAL_A" ] \
+    || fail "the held first unit does not hold $TOTAL_A diamonds before the by-uuid click (${S0_ITEM:-nothing} x${S0_COUNT:-0})"
+A_COMPONENT_BEFORE=$COMPONENT
+echo "  first unit before the click, held (parsed): $A_COMPONENT_BEFORE"
+LOOSE_COBBLE_BEFORE=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+echo "  loose cobblestone before the click: $LOOSE_COBBLE_BEFORE"
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_P=$(ctl screen)
+echo "  by-uuid clicks menu screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU_P")"
+jq -e '.screen == "container"' <<<"$MENU_P" >/dev/null \
+    || fail "/psu open $BYUUID_B did not open a container menu for the click: $(jq -c '{screen, container}' <<<"$MENU_P")"
+TITLE_P=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_P")
+[ "$TITLE_P" = "$UNIT: 2 of $SLOTS kinds, 12 items" ] \
+    || fail "the by-uuid clicks menu title is '$TITLE_P', expected '$UNIT: 2 of $SLOTS kinds, 12 items' (the second unit's exact totals)"
+MENU_P_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .count] | first // 0' <<<"$MENU_P")
+MENU_P_DIRT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:dirt") | .count] | first // 0' <<<"$MENU_P")
+[ "$MENU_P_COBBLE" = 7 ] && [ "$MENU_P_DIRT" = 5 ] \
+    || fail "the by-uuid clicks menu shows cobblestone $MENU_P_COBBLE / dirt $MENU_P_DIRT, expected 7 / 5"
+CSLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .slot] | first // empty' <<<"$MENU_P")
+[ -n "$CSLOT" ] || fail "no cobblestone slot in the by-uuid menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_P")"
+SHOT_P=${PSU_BYUUIDCLICKS_PNG:-/tmp/opencode/pocketstorage-byuuidclicks-menu.png}
+ctl screenshot "$SHOT_P" >/dev/null 2>&1 || echo "  (the by-uuid clicks menu screenshot did not run)"
+echo "  by-uuid clicks menu screenshot: $SHOT_P"
+echo "== P withdraw: click the second unit's cobblestone slot =="
+ctl click-slot "$CSLOT" >/dev/null
+ctl wait 8 >/dev/null
+MENU_P2=$(ctl screen)
+echo "  after the by-uuid withdraw click: $(jq -c '{rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU_P2")"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+LOOSE_COBBLE_AFTER=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+[ "$LOOSE_COBBLE_AFTER" = $((LOOSE_COBBLE_BEFORE + 7)) ] \
+    || fail "loose cobblestone is $LOOSE_COBBLE_AFTER after the click and close, expected $((LOOSE_COBBLE_BEFORE + 7)) (the withdrawn stack on the cursor, back in the inventory)"
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+if [ "$BYUUIDCLICKS_SELFTEST" = 1 ]; then
+    echo "(byuuidclicks-selftest: asserting the second unit still totals 999 after the click)"
+    [ "$TOTAL" = 999 ] || fail "byuuidclicks-selftest: the second unit totals $TOTAL after the click, the flipped expectation fails as it must"
+fi
+[ "$TOTAL" = 5 ] && [ "$KINDS" = 1 ] \
+    && [ "${S0_ITEM:-}" = "minecraft:dirt" ] && [ "${S0_COUNT:-}" = 5 ] \
+    || fail "the second unit after the click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly its 5 dirt (12 - the withdrawn 7 cobblestone)"
+case "$COMPONENT" in
+    *cobblestone*) fail "the second unit's component still names cobblestone after the withdraw: $COMPONENT" ;;
+esac
+[ "$B_BEFORE_TOTAL" = 12 ] || fail "internal: the second unit's pre-click total was $B_BEFORE_TOTAL, expected 12"
+echo "  the second unit's parsed component dropped by exactly the withdrawn 7-cobblestone stack: $B_COMPONENT_BEFORE -> $COMPONENT"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_BEFORE" ] \
+    || fail "the held first unit's component changed through the by-uuid click: before $A_COMPONENT_BEFORE, after $COMPONENT (expected byte-identical untouched)"
+echo "  the held first unit's parsed component is byte-identical untouched: $COMPONENT"
+echo "== P list: /psu list <second uuid> answers its exact post-click totals =="
+say "psu list $BYUUID_B"
+ctl wait 12 >/dev/null
+replies
+LIST_LINE_P=$(ctl messages 16 | jq -r '.chat[]' | grep -Fx "$UNIT: 1 of $SLOTS kinds, 5 items, $CAPACITY each at most" || true)
+echo "  list line (parsed): $LIST_LINE_P"
+[ -n "$LIST_LINE_P" ] || fail "/psu list $BYUUID_B did not answer the second unit's exact post-click totals (1 kind, 5 items): $(ctl messages 16 | jq -c .chat)"
+LIST_SLOT_P=$(ctl messages 16 | jq -r '.chat[]' | grep -Fx -- "- slot 1: minecraft:dirt x5" || true)
+echo "  list slot line (parsed): $LIST_SLOT_P"
+[ -n "$LIST_SLOT_P" ] || fail "/psu list $BYUUID_B did not name the second unit's remaining slot (dirt x5 at slot 1): $(ctl messages 16 | jq -c .chat)"
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_BEFORE" ] \
+    || fail "the /psu list changed the held first unit: $COMPONENT, expected byte-identical $A_COMPONENT_BEFORE"
+echo "== P list refusal: an unknown UUID is refused parsed for list, with no menu and no change =="
+UNKNOWN_UUID_P="11111111-2222-4333-8444-555555555555"
+[ "$UNKNOWN_UUID_P" != "$BYUUID_A" ] && [ "$UNKNOWN_UUID_P" != "$BYUUID_B" ] \
+    || fail "the unknown-uuid list fixture collides with a carried unit"
+say "psu list $UNKNOWN_UUID_P"
+ctl wait 12 >/dev/null
+replies
+REFUSAL_P=$(ctl messages 16 | jq -r '.chat[]' | grep -m1 -Fx "Unknown UUID" || true)
+echo "  list refusal (parsed): $REFUSAL_P"
+[ -n "$REFUSAL_P" ] || fail "listing the unknown uuid $UNKNOWN_UUID_P drew no 'Unknown UUID' refusal: $(ctl messages 16 | jq -c .chat)"
+SCREEN_P=$(ctl screen)
+echo "  screen after the list refusal: $(jq -c '{screen}' <<<"$SCREEN_P")"
+jq -e '.screen != "container"' <<<"$SCREEN_P" >/dev/null \
+    || fail "the unknown-uuid list opened a menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$SCREEN_P")"
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_BEFORE" ] \
+    || fail "the unknown-uuid list changed the held first unit: $COMPONENT, expected byte-identical $A_COMPONENT_BEFORE"
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$TOTAL" = 5 ] && [ "${S0_COUNT:-}" = 5 ] \
+    || fail "the unknown-uuid list changed the second unit (${S0_ITEM:-nothing} x${S0_COUNT:-0}, $TOTAL items), expected 5 dirt unchanged"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:diamond" ] && [ "${S0_COUNT:-}" = "$TOTAL_A" ] \
+    || fail "the first unit changed through phase P: ${S0_ITEM:-nothing} x${S0_COUNT:-0}, expected $TOTAL_A diamonds"
+echo "byuuidclicks PASS: clicking the by-uuid menu's cobblestone slot withdrew exactly that stack from the second unit (parsed 12 -> 5, cobblestone gone, loose cobblestone +7) while the held first unit's parsed component stayed byte-identical at 10 diamonds; /psu list <second uuid> answered its exact post-click totals (1 kind, 5 items, dirt x5 at slot 1) and an unknown uuid was refused parsed for list with no menu and no state change"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -994,4 +1122,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu, and a click in that by-uuid menu moves the named second unit only (its cobblestone stack out, the held first unit byte-identical) with /psu list <uuid> answering its exact post-click totals and refusing an unknown uuid"

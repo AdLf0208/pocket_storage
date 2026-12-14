@@ -754,6 +754,10 @@ pub enum Action {
     Put { item: String, count: u32 },
     /// List the held unit's contents.
     List,
+    /// List the carried unit whose UUID is `uuid` (a carried-minimum
+    /// extension of the held readout: upstream's `/psu list` names no
+    /// unit — it lists the world registry — and this port has none).
+    ListByUuid { uuid: String },
     /// Open the held unit's menu (upstream's `/psu open`).
     Open,
     /// Open the carried unit whose UUID is `uuid` (upstream's `/psu open <uuid>`,
@@ -799,7 +803,13 @@ pub fn parse(line: &str) -> Action {
         return Action::Unknown;
     }
     match words.next() {
-        Some("list") => Action::List,
+        Some("list") => match words.next() {
+            None => Action::List,
+            Some(uuid) if words.next().is_none() => Action::ListByUuid {
+                uuid: uuid.to_owned(),
+            },
+            Some(_) => Action::Unknown,
+        },
         Some("put") => {
             let Some(item) = words.next() else {
                 return Action::Unknown;
@@ -1266,6 +1276,40 @@ mod tests {
             "with nothing carried, even a well-formed uuid opens nothing"
         );
         assert_eq!(UNKNOWN_UUID, "Unknown UUID", "upstream's refusal line");
+    }
+
+    #[test]
+    fn a_list_by_uuid_reads_the_uuid_and_looks_up_only_carried_units() {
+        let first = "0022f30c-2ac1-4ef8-b028-39dfb19a7f04";
+        let second = "0022f248-99b4-41f7-a520-17e155cd06e1";
+        assert_eq!(
+            parse(&format!("psu list {second}")),
+            Action::ListByUuid {
+                uuid: second.to_owned()
+            },
+            "a list with one argument names the unit by its uuid"
+        );
+        assert_eq!(
+            parse("psu list"),
+            Action::List,
+            "a list with no argument still reads the held unit"
+        );
+        assert_eq!(
+            parse(&format!("psu list {second} extra")),
+            Action::Unknown,
+            "a list with two arguments is not a usage"
+        );
+        let carried: [(u32, Option<&str>); 3] = [(0, Some(first)), (2, Some(second)), (3, None)];
+        assert_eq!(
+            slot_for_carried_uuid(second, &carried),
+            Some(2),
+            "the second carried unit answers a list for its own uuid, not the held first unit's slot"
+        );
+        assert_eq!(
+            slot_for_carried_uuid("11111111-2222-4333-8444-555555555555", &carried),
+            None,
+            "a well-formed uuid no carried unit holds lists nothing (the caller refuses it as unknown)"
+        );
     }
 
     #[test]
