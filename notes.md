@@ -740,7 +740,7 @@ screen JSON above.
 | the screen / menu (`PSUGui`) | **tested** — phase K: opens by `/psu open` and by plain use, title/kinds exact, withdraw 255→191 and deposit 191→255 through clicks, inventory exact both ends; screenshot read back |
 | menu-slot backing at full tier counts | blocked(MenuSlotPlace::HeldItem capacity 99); shown counts capped at the item stack size (CountExceeded), exact counts in title + component |
 | tier-4 menu slots 54..63 | blocked(menu paging beyond 6 chest rows) |
-| non-pickup menu clicks (quick-move/drag/swap/clone/throw) | not ported — gap |
+| non-pickup menu clicks (quick-move/drag/swap/clone/throw) | quick-move OUT tested (phase R, 0.2.13 slice below); quick-move in / drag / clone / throw not ported — gap with reasons; swap upstream-faithful no-op |
 | pickup absorption + voiding | not ported — gated open (`item_picked_up*` present), next slice |
 | everything else (tiers, recipes, gestures, lock, drop/relaunch) | tested — phases A–J in the same run, unchanged from slice 2 |
 
@@ -1704,21 +1704,71 @@ title refresh after click moves, by-UUID open/clicks/list, tiers and
 upgrades, gestures, locked containers, pickup absorption, tooltip lines
 and unit UUIDs are all re-proven in game at the new pin."*
 
+
+## Quick-move out of the unit menu (0.2.13, pin 7ec3f5b, resumed and closed 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+Adoption: the 2026-12-14 session implemented this slice (TDD red `sdk-quickmove-test-red.log` EXIT:101 in `quickmove-7ec3f5b/`), built 0.2.13 twice byte-identical, then stopped mid-e2e with the notes unwritten (`STOPPED.md` there). This session adopted those exact bytes, re-gated at the same pin, and re-proved everything below; no production code changed in the resume.
+
+### Gate (log: `quickmove-resume-7ec3f5b/gate.log`, quoted Next slice verbatim before any edit)
+
+- Licence/dispatch fresh: `licence-gate.py` exit 0 (MIT dispatchable); `dispatch-gate.py` exit 0 (OURS on main — Update route); `precheck-mod.py` exit 3 (continuation slice on an already-ported port, expected).
+- Upstream re-verified at Flanks255/PocketStorage 7257f80 (shallow clone read, then deleted): custom-GUI shift-give in `PSUContainer.networkSlotClick` empty-cursor branch (`PSUContainer.java` ~97-111; extract 64, or 1 with ctrl, half-stack right-click, then `giveItemToPlayer`); cap in `PSUItemHandler.extractItem` (`PSUItemHandler.java:161-186`, min of amount, slot count, item max stack); vanilla-menu quick-move-in voids overflow (`PSUContainer.quickMoveStack` :123-134 → `insertItemSlotless` `PSUItemHandler.java:90-123`, allowVoid at :102); SWAP refused (`PSUContainer.java:49-55`); DROP is the SlotKeyPacket path (:57-66), not ClickType.THROW.
+- Pin surface: `MenuClickedEvent.mode` is the ClickType id (0 pickup, 1 quick move, 2 swap, 3 clone, 4 throw, 6 pickup-all) per the 7ec3f5b SDK `container_click` doc; `ctl click-slot SLOT shift` emits mode 1. Quick-move OUT is expressible; quick-move IN as upstream writes it is not carried (see defect note); drag/clone/throw have no same-shape surface; mode 2 no-op is upstream-faithful. `/psu recover` stays blocked(no world unit registry).
+
+### Upstream defect not reproduced
+
+Upstream's player-slot quick-move voids whatever does not fit (`allowVoid=true`, `PSUItemHandler.java:102`): shift-clicking a 64-stack into a unit whose matching slot has 5 room left destroys 59. The port does not carry quick-move-in at all this slice rather than reproduce the void; the corrected non-voiding variant (remainder stays in the player slot) is the recorded next slice. Quick-move-out has no such defect (upstream gives the extracted stack to the player whole).
+
+### Landed scope (0.2.13, unchanged bytes from the adopted implementation)
+
+- `src/runtime.rs`: pure `quick_move_out_plan` + `QuickMove` (empty cursor and a filled in-tier slot only; amount = entry count capped at the item max stack and at 64). Unit tests `quick_move_out_takes_one_stack_from_a_filled_slot_with_an_empty_cursor` and `quick_move_out_moves_nothing_for_an_empty_slot_past_the_tier_or_a_loaded_cursor`.
+- `src/lib.rs`: mode 1 on a Native unit slot runs `unit_quick_move_out` — merge one stack into the player's inventory, extract only what landed from the component, roll the loose stack back out on a refused unit write, then `refresh_menu` re-titles the still-open menu. Mode 1 on a player slot, and every other non-pickup mode, moves nothing (documented in `on_menu_clicked`).
+- `horizon-mod.toml` + `Cargo.toml` at 0.2.13 (verified unused: registry main via GitLab API lists only 0.2.1/0.2.5; no open MR). Package: `pocketstorage.hmod` 61,911 B, sha256 `b393ef1b0baa46cd3cf9b9f10529a59f6b011dbd078e1eb4dfb7d5718f974d65`, pin 7ec3f5b46c.../e59da909....
+
+### Evidence (all in `quickmove-resume-7ec3f5b/` unless named)
+
+| Leg | Form | Verdict |
+|---|---|---|
+| ladder | `local-pipeline.sh pocketstorage`, queue 3/5 running 0 waiting, all steps **forwarded** (BUILD_LOCAL unset): unit 52 tests, clippy, fmt, build x2, check, fits, verify-sdk-package | PASS, `pocketstorage-pipeline/20261215-111735/` OVERALL PASS |
+| GH acceptance | author repo AdLf0208/pocket_storage branch `test/github-actions-pocketstorage` @49d27c9 (exact slice bytes + template workflow adapted: QUICKMOVE_SELFTEST leg), run **49510262357**; logs mirrored at `github-actions-probes/pocketstorage/run-49510262357/` | ladder EXIT:0 x3; e2e `quickmove PASS` + `PASS:` + `EXIT:0`; inverted leg FAIL at R (expected 999, actual 5) `EXIT:1`. Released launcher refused hosted (`calls.json: unknown asset kind "calls"`, native-build EXIT:1) — the workflow's cached runner-built pin launcher retry built `native-7ec3f5b-4d3268ea781a` EXIT:0 |
+| local default (vision leg) | released launcher 0.2.110 scoped-local build (forwarded attempt logged exit 127 remote relative-path class; released built direct, no override) + e2e leased; screenshots inside the same run | PASS + `EXIT:0` (`e2e-default.log`, copied to `pocketstorage-e2e/e2e-launcher-7ec3f5b-quickmove-default.log`). Phase R parsed: still-open title `pocketstorage:psu_1: 1 of 8 kinds, 5 items`, rows dirt x5 only, carried null; B component 12 -> 5 dirt-only, loose cobblestone +7; held A byte-identical |
+| local quickmove selftest | same leased form, **forwarded** remote direct run | FAIL at R as required (expected `999 items`, actual `1 of 8 kinds, 5 items`) + `EXIT:1` (`e2e-quickmove-selftest-forwarded.log`) |
+| local forwarded attempts kept | build-slot `e2e` wrapper forwarded and scoped-local both failed before the scenario: legacy `tools/horizon.py` reads a retired `compatibility.json` this SDK-format port does not carry (`e2e-default-forwarded-failed.log`, `e2e-default-localwrapper-failed.log`) | harness plumbing only; the launcher-game leased form above is the port's sanctioned recipe and its game is the exact 0.2.13 export |
+
+Vision (read back after the local default run, `quickmove-resume-7ec3f5b/shots/`): `quickmove-menu-screen.png` shows the still-open menu titled `pocketstorage:psu_1: 1 of 8 kinds, 5 items` with dirt x5 alone in the unit row, the cobblestone x7 now in the inventory hotbar next to the held unit, and an empty cursor — agreeing with the parsed R assertions. `titlerefresh-menu-screen.png` (phase Q, same run) shows the same title with the withdrawn cobblestone x7 in the inventory. No vision/parsed disagreement.
+
+### Coverage (this slice)
+
+| Family | Status |
+|---|---|
+| quick-move OUT (mode 1, unit slot, empty cursor) | **tested** — unit tests (cap/empty/loaded-cursor) + phase R in game at both the GH and local legs: cobble stack out exact (B -7 into inventory, title follows, A identical), empty-slot shift-click moves nothing, second kind (dirt) out the same way to an empty unit; QUICKMOVE_SELFTEST inverted EXIT:1 both legs |
+| quick-move IN (mode 1, player slot) | not ported — upstream voids overflow (defect above); corrected non-voiding variant is the next slice |
+| swap (mode 2) | upstream-faithful no-op (refused upstream at PSUContainer.java:49-55) |
+| drag (5) / clone (3) / throw (4) | not ported — upstream gestures are custom-packet paths (networkSlotClick ctrl-extract, SlotKeyPacket DROP), no same-shape menu surface in the chest view |
+| `/psu recover` of a unit nobody carries | blocked(no world unit registry) unchanged |
+| all earlier families (tiers/recipes/gestures/lock/pickup/tooltip/UUID/by-UUID/title-refresh) | re-proven in the same default run (phases A-Q) both legs |
+
+**Changelog for the resubmission** (verbatim): *"0.2.13 adds quick-move out of the unit menu: shift-clicking a filled unit slot with an empty cursor gives that stack (one at a time) to your inventory, the still-open menu re-titles to the new totals, and the held unit is untouched. Quick-move into the unit, drag, clone and throw clicks remain not carried."*
+
 ## Next slice
 
-Non-pickup menu clicks (quick-move first), after the recut 0.2.12 publishes:
-the gap line is the coverage row "non-pickup menu clicks
-(quick-move/drag/swap/clone/throw) | not ported — gap" carried since the
-recut slice — today every non-pickup-mode click in the unit's menu moves
-nothing (`on_menu_clicked` returns unless mode 0). It fits the machines
-tier: the click path, the pure click plan and the title refresh exist, so
-the slice gates upstream's quick-move semantics first (jar/source), then
-executes the minimum quick-move subset against the same component.
-In-game assertion: open unit B by UUID while holding A, quick-move B's
-cobblestone stack out of the menu with the click mode the upstream
-semantics declare, and assert B's parsed component dropped by exactly
-that stack into the inventory while the still-open parsed title follows
-(the title-refresh path) and A's parsed component stays byte-identical;
-a `*_SELFTEST=1` flip of the post-move total fails the leg. `/psu recover`
-of a unit nobody carries stays blocked(no world unit registry) unless a
-registry slice is wanted first.
+Quick-move IN (player-slot shift-click), corrected non-voiding: the gap is
+the gate verdict above — upstream deposits the clicked player stack into
+the unit through `insertItemSlotless(stack, true, true)`
+(`PSUContainer.quickMoveStack`, `PSUContainer.java:123-134`) and voids any
+overflow past the matching slot (allowVoid, `PSUItemHandler.java:102`),
+which the port must not reproduce. It fits the machines tier beside the
+quick-move-out path just shipped: same mode-1 click, same component, the
+pure plan gains the deposit branch (top up the matching slot or first
+empty slot, remainder stays in the player slot). In-game assertion: open
+unit B by UUID while holding A, give B a cobblestone slot with exactly 5
+room (250/255), shift-click a 64 cobblestone stack from a player slot,
+and assert B's parsed component topped up by exactly 5 with the remaining
+59 still parsed in that player slot (upstream would have voided the 59),
+the still-open title following to the post-move totals and A's parsed
+component byte-identical; a `*_SELFTEST=1` flip of the post-move total
+fails the leg. Drag/clone/throw stay not carried (custom-packet gestures,
+no same-shape surface); `/psu recover` stays blocked(no world unit
+registry) unless a registry slice is wanted first.

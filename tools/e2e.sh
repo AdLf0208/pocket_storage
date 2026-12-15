@@ -83,6 +83,12 @@
 #     with the stack on the cursor and A byte-identical; clicking it back
 #     must re-title to 2 kinds, 12 items, still open.
 #
+#  R  quick-move out (shift-click): holding A, shift-click B's cobblestone
+#     slot in its by-UUID menu (`ctl click-slot SLOT shift`) — B's component
+#     drops exactly that stack into the inventory, the still-open title
+#     follows, A byte-identical; an empty-slot shift-click moves nothing and
+#     a second kind (dirt) shift-clicks out exactly the same way.
+#
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
 # so the upgrade family has its own counterfactual. MENU_SELFTEST=1 flips K's
@@ -93,6 +99,7 @@
 # BYUUID_SELFTEST=1 flips O's expected second-unit total (it must FAIL too).
 # BYUUIDCLICKS_SELFTEST=1 flips P's post-click second-unit total (FAIL too).
 # TITLEREFRESH_SELFTEST=1 flips Q's still-open post-click title total (FAIL too).
+# QUICKMOVE_SELFTEST=1 flips R's still-open post-quick-move title total (FAIL too).
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -106,6 +113,7 @@ UUID_SELFTEST=${UUID_SELFTEST:-0}
 BYUUID_SELFTEST=${BYUUID_SELFTEST:-0}
 BYUUIDCLICKS_SELFTEST=${BYUUIDCLICKS_SELFTEST:-0}
 TITLEREFRESH_SELFTEST=${TITLEREFRESH_SELFTEST:-0}
+QUICKMOVE_SELFTEST=${QUICKMOVE_SELFTEST:-0}
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
@@ -1198,6 +1206,145 @@ read_unit
 echo "  the held first unit's parsed component is byte-identical untouched through phase Q: $COMPONENT"
 echo "titlerefresh PASS: withdrawing B's cobblestone stack re-titled the still-open by-uuid menu parsed to '1 of 8 kinds, 5 items' with the 7-stack on the cursor and A byte-identical, and clicking it back re-titled it parsed to '2 of 8 kinds, 12 items' still open (B's component restored byte-identical, loose cobblestone exact at both ends)"
 
+echo "== R: shift-clicking a unit slot gives its stack to the inventory =="
+# B is back at 12 after Q. Holding A, open B by UUID and shift-click its
+# cobblestone slot: B drops exactly that stack into the loose inventory,
+# the still-open title follows, A byte-identical. An empty-slot shift-click
+# then moves nothing, and B's remaining kind shift-clicks out the same way.
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+A_COMPONENT_R0=$COMPONENT
+[ "$A_COMPONENT_R0" = "$A_COMPONENT_BEFORE" ] \
+    || fail "the held first unit changed before phase R: $A_COMPONENT_R0, expected byte-identical $A_COMPONENT_BEFORE"
+LOOSE_COBBLE_R0=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+LOOSE_DIRT_R0=$(ctl inventory | jq -r '.counts["minecraft:dirt"] // 0')
+echo "  loose cobblestone/dirt before the shift-clicks: $LOOSE_COBBLE_R0/$LOOSE_DIRT_R0"
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_R=$(ctl screen)
+echo "  quick-move menu screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU_R")"
+jq -e '.screen == "container"' <<<"$MENU_R" >/dev/null \
+    || fail "/psu open $BYUUID_B did not open a container menu for the shift-click: $(jq -c '{screen, container}' <<<"$MENU_R")"
+TITLE_R=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_R")
+[ "$TITLE_R" = "$UNIT: 2 of $SLOTS kinds, 12 items" ] \
+    || fail "the quick-move menu title is '$TITLE_R', expected '$UNIT: 2 of $SLOTS kinds, 12 items' before the shift-click"
+CSLOT_R=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .slot] | first // empty' <<<"$MENU_R")
+[ -n "$CSLOT_R" ] || fail "no cobblestone slot in the quick-move menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_R")"
+EXPECT_R_TOTAL=5
+if [ "$QUICKMOVE_SELFTEST" = 1 ]; then
+    EXPECT_R_TOTAL=999
+    echo "(quickmove-selftest: expecting the still-open title to total $EXPECT_R_TOTAL items after the shift-click)"
+fi
+echo "== R quick-move: shift-click the cobblestone slot =="
+ctl click-slot "$CSLOT_R" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_R2=$(ctl screen)
+echo "  still-open menu after the shift-click: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU_R2")"
+jq -e '.screen == "container"' <<<"$MENU_R2" >/dev/null \
+    || fail "the menu is no longer open after the shift-click: $(jq -c '{screen}' <<<"$MENU_R2")"
+TITLE_R2=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_R2")
+[ "$TITLE_R2" = "$UNIT: 1 of $SLOTS kinds, $EXPECT_R_TOTAL items" ] \
+    || fail "the still-open menu title after the shift-click is '$TITLE_R2', expected '$UNIT: 1 of $SLOTS kinds, $EXPECT_R_TOTAL items' (the cobblestone stack given out)"
+if [ "$QUICKMOVE_SELFTEST" = 1 ]; then
+    fail "quickmove-selftest: the still-open title matched the flipped total $EXPECT_R_TOTAL, the flipped expectation fails as it must"
+fi
+MENU_R2_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .count] | first // 0' <<<"$MENU_R2")
+MENU_R2_DIRT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:dirt") | .count] | first // 0' <<<"$MENU_R2")
+[ "$MENU_R2_COBBLE" = 0 ] && [ "$MENU_R2_DIRT" = 5 ] \
+    || fail "the still-open menu shows cobblestone $MENU_R2_COBBLE / dirt $MENU_R2_DIRT after the shift-click, expected 0 / 5"
+CARRIED_R2_ITEM=$(jq -r '(.carried // .cursor // {}).item // ""' <<<"$MENU_R2")
+CARRIED_R2_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_R2")
+echo "  carried after the shift-click (parsed): $CARRIED_R2_ITEM x$CARRIED_R2_COUNT"
+[ -z "$CARRIED_R2_ITEM" ] && [ "$CARRIED_R2_COUNT" = 0 ] \
+    || fail "the cursor is not empty after the shift-click: $CARRIED_R2_ITEM x$CARRIED_R2_COUNT, expected empty (the stack went to the inventory, not the cursor)"
+SHOT_R=${PSU_QUICKMOVE_PNG:-/tmp/opencode/pocketstorage-quickmove-menu.png}
+ctl screenshot "$SHOT_R" >/dev/null 2>&1 || echo "  (the quick-move screenshot did not run)"
+echo "  quick-move menu screenshot (still open, post-shift-click): $SHOT_R"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+LOOSE_COBBLE_R1=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+[ "$LOOSE_COBBLE_R1" = $((LOOSE_COBBLE_R0 + 7)) ] \
+    || fail "loose cobblestone is $LOOSE_COBBLE_R1 after the shift-click and close, expected $((LOOSE_COBBLE_R0 + 7)) (the given-out stack, exact)"
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$TOTAL" = 5 ] && [ "$KINDS" = 1 ] \
+    && [ "${S0_ITEM:-}" = "minecraft:dirt" ] && [ "${S0_COUNT:-}" = 5 ] \
+    || fail "the second unit after the shift-click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly its 5 dirt (12 - the given-out 7 cobblestone)"
+case "$COMPONENT" in
+    *cobblestone*) fail "the second unit's component still names cobblestone after the shift-click: $COMPONENT" ;;
+esac
+echo "  the second unit's parsed component dropped exactly the given-out cobblestone stack: $COMPONENT"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_R0" ] \
+    || fail "the held first unit's component changed through the shift-click: $COMPONENT, expected byte-identical $A_COMPONENT_R0"
+echo "  the held first unit's parsed component is byte-identical untouched through the shift-click: $COMPONENT"
+echo "== R control: an empty-slot shift-click moves nothing =="
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_R3=$(ctl screen)
+TITLE_R3=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_R3")
+[ "$TITLE_R3" = "$UNIT: 1 of $SLOTS kinds, 5 items" ] \
+    || fail "the quick-move control menu title is '$TITLE_R3', expected '$UNIT: 1 of $SLOTS kinds, 5 items' before the empty-slot shift-click"
+ESLOT_R=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | first // empty' <<<"$MENU_R3")
+[ -n "$ESLOT_R" ] || fail "no first menu slot in the quick-move control menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_R3")"
+ctl click-slot "$ESLOT_R" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_R4=$(ctl screen)
+echo "  still-open menu after the empty-slot shift-click: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU_R4")"
+TITLE_R4=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_R4")
+[ "$TITLE_R4" = "$UNIT: 1 of $SLOTS kinds, 5 items" ] \
+    || fail "the still-open title after the empty-slot shift-click is '$TITLE_R4', expected '$UNIT: 1 of $SLOTS kinds, 5 items' unchanged"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$TOTAL" = 5 ] && [ "${S0_ITEM:-}" = "minecraft:dirt" ] && [ "${S0_COUNT:-}" = 5 ] \
+    || fail "the empty-slot shift-click changed the second unit (${S0_ITEM:-nothing} x${S0_COUNT:-0}, $TOTAL items), expected 5 dirt unchanged"
+LOOSE_DIRT_R1=$(ctl inventory | jq -r '.counts["minecraft:dirt"] // 0')
+[ "$LOOSE_DIRT_R1" = "$LOOSE_DIRT_R0" ] \
+    || fail "loose dirt is $LOOSE_DIRT_R1 after the empty-slot shift-click, expected $LOOSE_DIRT_R0 unchanged"
+echo "  the empty-slot shift-click moved nothing: title, unit and loose dirt exact unchanged"
+echo "== R second kind: shift-click the dirt slot out the same way =="
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_R5=$(ctl screen)
+DSLOT_R=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:dirt") | .slot] | first // empty' <<<"$MENU_R5")
+[ -n "$DSLOT_R" ] || fail "no dirt slot in the quick-move second-kind menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_R5")"
+ctl click-slot "$DSLOT_R" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_R6=$(ctl screen)
+echo "  still-open menu after the dirt shift-click: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU_R6")"
+TITLE_R6=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_R6")
+[ "$TITLE_R6" = "$UNIT: 0 of $SLOTS kinds, 0 items" ] \
+    || fail "the still-open title after the dirt shift-click is '$TITLE_R6', expected '$UNIT: 0 of $SLOTS kinds, 0 items' (the last kind given out)"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$TOTAL" = 0 ] && [ "$KINDS" = 0 ] \
+    || fail "the second unit after the dirt shift-click holds $TOTAL items in $KINDS kinds, expected empty (0 items)"
+case "$COMPONENT" in
+    *contents*) fail "the emptied second unit still carries a contents component: $COMPONENT" ;;
+esac
+LOOSE_DIRT_R2=$(ctl inventory | jq -r '.counts["minecraft:dirt"] // 0')
+[ "$LOOSE_DIRT_R2" = $((LOOSE_DIRT_R0 + 5)) ] \
+    || fail "loose dirt is $LOOSE_DIRT_R2 after the dirt shift-click, expected $((LOOSE_DIRT_R0 + 5)) (the given-out 5, exact)"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_R0" ] \
+    || fail "the held first unit's component changed through phase R: $COMPONENT, expected byte-identical $A_COMPONENT_R0"
+echo "  the held first unit's parsed component is byte-identical untouched through phase R: $COMPONENT"
+echo "quickmove PASS: shift-clicking B's cobblestone slot in its by-uuid menu gave exactly that stack to the inventory (parsed B 12 -> 5 dirt-only, loose cobblestone +7, still-open title '1 of 8 kinds, 5 items') while the held first unit stayed byte-identical; an empty-slot shift-click moved nothing (title/unit/loose exact) and the dirt stack shift-clicked out the same way (still-open title '0 of 8 kinds, 0 items', B empty, loose dirt +5)"
+
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
 # access rule its open path asks; the unit's transfers go through the sided capability,
@@ -1257,4 +1404,4 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu, and a click in that by-uuid menu moves the named second unit only (its cobblestone stack out, the held first unit byte-identical) with /psu list <uuid> answering its exact post-click totals and refusing an unknown uuid, and a click that moves items re-titles the still-open by-uuid menu in place (withdraw to 1 kind, 5 items and deposit back to 2 kinds, 12 items, both read parsed without closing, the withdrawn stack staying on the cursor and the held first unit byte-identical)"
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu, and a click in that by-uuid menu moves the named second unit only (its cobblestone stack out, the held first unit byte-identical) with /psu list <uuid> answering its exact post-click totals and refusing an unknown uuid, and a click that moves items re-titles the still-open by-uuid menu in place (withdraw to 1 kind, 5 items and deposit back to 2 kinds, 12 items, both read parsed without closing, the withdrawn stack staying on the cursor and the held first unit byte-identical, and shift-clicking a unit slot gives its stack to the inventory (cobblestone out with the still-open title following, an empty-slot shift-click moving nothing, and the last kind out to an empty unit, the held first unit byte-identical throughout)"

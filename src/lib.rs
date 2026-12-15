@@ -33,10 +33,10 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, Tier,
-    TitleRefresh, UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
-    id_line_insert_index, is_unit, is_uuid, menu_click_plan, menu_rows, slot_for_carried_uuid,
-    tier_of, title_refresh, tooltip_lines, uuid_or_mint,
+    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, QuickMove,
+    Tier, TitleRefresh, UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
+    id_line_insert_index, is_unit, is_uuid, menu_click_plan, menu_rows, quick_move_out_plan,
+    slot_for_carried_uuid, tier_of, title_refresh, tooltip_lines, uuid_or_mint,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -1232,12 +1232,16 @@ fn refresh_menu(
     let _ = host.menu_set_items(uuid, new_window, menu_items(&*host, contents));
 }
 
-/// Puts `amount` of `stack` into the player's own inventory slots (the
-/// carried-stack safety net for a refused title refresh: what could not ride
-/// the new cursor lands in the inventory, never nowhere).
-fn stash_into_inventory(host: &mut dyn ServerHost, uuid: u128, stack: &ItemStack, amount: u32) {
+/// Puts `amount` of `stack` into the player's own inventory slots, merging
+/// slot by slot in inventory order, and returns how many actually landed.
+fn insert_into_inventory(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    stack: &ItemStack,
+    amount: u32,
+) -> u32 {
     let Some(player) = host.player(uuid) else {
-        return;
+        return 0;
     };
     let resource = ItemResource::of(stack);
     let slots = player.inventory_slots(&*host).unwrap_or_default();
@@ -1258,6 +1262,14 @@ fn stash_into_inventory(host: &mut dyn ServerHost, uuid: u128, stack: &ItemStack
         }
         Ok::<(), ()>(())
     });
+    amount - left
+}
+
+/// Puts `amount` of `stack` into the player's own inventory slots (the
+/// carried-stack safety net for a refused title refresh: what could not ride
+/// the new cursor lands in the inventory, never nowhere).
+fn stash_into_inventory(host: &mut dyn ServerHost, uuid: u128, stack: &ItemStack, amount: u32) {
+    let _ = insert_into_inventory(host, uuid, stack, amount);
 }
 
 /// The stack at inventory `slot` (`inventory_slots` numbering), if any.
@@ -1291,16 +1303,19 @@ fn write_unit_slot(
     player.set_inventory_slot(host, slot, Some(stack)).is_ok()
 }
 
-/// A click in an open menu: a pickup click (mode 0) on one of this mod's menu
-/// windows is executed — against the unit for a menu slot, as vanilla's pickup
-/// between the slot and the cursor for a player slot. Quick-move, drag, swap,
-/// clone and throw clicks move nothing (recorded gap), as do clicks in any
-/// other menu.
+/// A click in an open menu, by ClickType id: a pickup click (mode 0) is
+/// executed — against the unit for a menu slot, as vanilla's pickup between
+/// the slot and the cursor for a player slot. A quick-move click (mode 1) on
+/// a unit slot gives that slot's stack to the player's inventory (upstream's
+/// custom-GUI shift-give); on a player slot it moves nothing this slice
+/// (quick-move in is deferred in the gate log). Swap is refused upstream
+/// outright, so mode 2 moving nothing is faithful; drag, clone and throw
+/// are not carried (gate). Clicks in any other menu move nothing here.
 fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
     let Some(slot) = open_slot(event.uuid, event.window) else {
         return;
     };
-    if event.mode != 0 || event.slot < 0 {
+    if (event.mode != 0 && event.mode != 1) || event.slot < 0 {
         return;
     }
     let Some(menu) = host.menu(event.uuid, event.window) else {
@@ -1316,17 +1331,82 @@ fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
         MenuButton::Left
     };
     match menu.slot_backing(&*host, index) {
-        Some(MenuSlotBacking::Native(unit_slot)) => unit_menu_click(
-            host,
-            event.uuid,
-            event.window,
-            menu,
-            slot,
-            unit_slot,
-            button,
-        ),
-        Some(MenuSlotBacking::Player(_)) => player_menu_click(host, menu, index, button),
+        Some(MenuSlotBacking::Native(unit_slot)) => {
+            if event.mode == 1 {
+                unit_quick_move_out(host, event.uuid, event.window, menu, slot, unit_slot);
+            } else {
+                unit_menu_click(
+                    host,
+                    event.uuid,
+                    event.window,
+                    menu,
+                    slot,
+                    unit_slot,
+                    button,
+                );
+            }
+        }
+        Some(MenuSlotBacking::Player(_)) if event.mode == 0 => {
+            player_menu_click(host, menu, index, button)
+        }
         _ => {}
+    }
+}
+
+/// A quick-move click on one of the unit's own menu slots: the pure plan
+/// decides (empty cursor, filled slot, one stack at most), the stack merges
+/// into the player's inventory, and only what actually landed leaves the
+/// unit — a refused unit write takes the moved stack back out of the loose
+/// inventory. The view then refreshes under the post-move title.
+fn unit_quick_move_out(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    window: i32,
+    menu: MenuRef,
+    inv_slot: u32,
+    unit_slot: usize,
+) {
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        forget_open(uuid, window);
+        return;
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return;
+    };
+    let mut contents = read_contents(&stack, tier);
+    let cursor_empty = menu.carried(&*host).flatten().is_none();
+    let max_stack = contents
+        .get(unit_slot)
+        .and_then(|entry| item_key(&*host, &entry.item))
+        .and_then(|key| host.max_stack_size(key))
+        .unwrap_or(64);
+    let QuickMove::MoveOut { amount, .. } =
+        quick_move_out_plan(&contents, unit_slot, cursor_empty, max_stack)
+    else {
+        return;
+    };
+    let Some(entry) = contents.get(unit_slot).cloned() else {
+        return;
+    };
+    let Some(key) = item_key(&*host, &entry.item) else {
+        return;
+    };
+    let Some(wanted) = ItemStack::new(key, amount) else {
+        return;
+    };
+    let moved = insert_into_inventory(host, uuid, &wanted, amount);
+    if moved == 0 {
+        return;
+    }
+    contents.extract(unit_slot, moved);
+    if write_unit_slot(host, player, inv_slot, &stack, &contents) {
+        refresh_menu(host, uuid, window, inv_slot, tier, &contents);
+    } else {
+        let _ = extract_loose(host, player, &entry.item, moved);
+        contents.insert(&entry.item, moved);
     }
 }
 

@@ -569,6 +569,47 @@ pub fn menu_click_plan(
     }
 }
 
+/// What a quick-move (shift-click) on one of the unit's own menu slots does.
+/// Upstream's custom screen gives the clicked stack to the player when the
+/// cursor is empty (`networkSlotClick`'s shift branch), extracting one stack
+/// at most (`PSUItemHandler.extractItem` caps at the item's max stack size
+/// and at the 64 the click asks for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickMove {
+    /// Nothing moves: an empty or padding slot, or a loaded cursor (with a
+    /// stack carried upstream's click is the deposit branch, never a give).
+    Nothing,
+    /// Move `amount` of `slot`'s entry out of the unit, into the inventory.
+    MoveOut {
+        /// The unit slot clicked.
+        slot: usize,
+        /// How many move: the entry's count capped at one stack.
+        amount: u32,
+    },
+}
+
+/// The move one quick-move click on a unit slot makes: with an empty cursor
+/// a filled slot gives one stack at most — its count capped at the item's
+/// max stack size and at 64. Anything else moves nothing.
+#[must_use]
+pub fn quick_move_out_plan(
+    contents: &Contents,
+    slot: usize,
+    cursor_empty: bool,
+    max_stack: u32,
+) -> QuickMove {
+    if !cursor_empty {
+        return QuickMove::Nothing;
+    }
+    let Some(Some(entry)) = contents.slots.get(slot) else {
+        return QuickMove::Nothing;
+    };
+    QuickMove::MoveOut {
+        slot,
+        amount: entry.count.min(max_stack.max(1)).min(64),
+    }
+}
+
 impl Contents {
     /// The menu's slots: the unit's first slots in order, with their exact
     /// counts, padded with empties to whole rows. Tier 4 shows 54 of 64.
@@ -1755,6 +1796,48 @@ mod tests {
                 title: "pocketstorage:psu_1: 2 of 8 kinds, 12 items".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn quick_move_out_takes_one_stack_from_a_filled_slot_with_an_empty_cursor() {
+        // The by-UUID menu shape: B's cobblestone slot holds 7; a shift-click
+        // with nothing on the cursor moves exactly that stack out.
+        let unit = contents(
+            TIER1,
+            &[(0, "minecraft:cobblestone", 7), (1, "minecraft:dirt", 5)],
+        );
+        assert_eq!(
+            quick_move_out_plan(&unit, 0, true, 64),
+            QuickMove::MoveOut { slot: 0, amount: 7 }
+        );
+        // One stack at most (upstream's extract cap): a 255-count slot moves
+        // one max stack, and the item's own max caps below that.
+        let deep = contents(TIER1, &[(0, "minecraft:diamond", 255)]);
+        assert_eq!(
+            quick_move_out_plan(&deep, 0, true, 64),
+            QuickMove::MoveOut {
+                slot: 0,
+                amount: 64
+            }
+        );
+        assert_eq!(
+            quick_move_out_plan(&deep, 0, true, 16),
+            QuickMove::MoveOut {
+                slot: 0,
+                amount: 16
+            }
+        );
+    }
+
+    #[test]
+    fn quick_move_out_moves_nothing_for_an_empty_slot_past_the_tier_or_a_loaded_cursor() {
+        let unit = contents(TIER1, &[(1, "minecraft:dirt", 5)]);
+        // An empty in-tier slot and a slot past the tier (menu padding).
+        assert_eq!(quick_move_out_plan(&unit, 0, true, 64), QuickMove::Nothing);
+        assert_eq!(quick_move_out_plan(&unit, 8, true, 64), QuickMove::Nothing);
+        // Upstream's shift-give branch only runs with an empty cursor; with a
+        // stack carried the click is the deposit branch, not a quick-move.
+        assert_eq!(quick_move_out_plan(&unit, 1, false, 64), QuickMove::Nothing);
     }
 
     #[test]
