@@ -16,27 +16,38 @@
 //! menu — `/psu open <uuid>` the carried unit with that UUID instead of the
 //! held one: its slots shown in a chest-shaped view, a click depositing from or
 //! withdrawing to the cursor one stack at a time against the same component.
-//! `/psu put|list` remain the command path beside the menu.
+//! `/psu put|list` remain the command path beside the menu. Each minted unit
+//! is also recorded in the save's world unit registry (`units.txt` in the
+//! mod's `world_data_files` root: uuid → carried-by/dropped-at, updated on
+//! inventory tick, pickup and item spawn), and `/psu recover <uuid>`
+//! (permission 1, upstream's level) gives a dropped unit back exactly as
+//! it lay. Minting or opening a unit also touches its registry access
+//! metadata (first/last accessing player and game tick, upstream's
+//! `PSUData.Metadata`), and `/psu registry` (permission 1) answers the
+//! registry listing with it.
 //! `notes.md` records how each retired `.hnmod` helper maps onto this file.
 
 pub mod runtime;
 
 use mod_api::{
     self, ClientHost, Command, CommandArgumentValue, CommandInvocation, CommandSource, Component,
-    CraftingGrid, CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand, Hooks, Host,
-    HostSide, HostTransaction, ITEMS, Identifier, InteractionResult, InventoryTickEvent, ItemKey,
-    ItemPart, ItemPickedUpPartialEvent, ItemPickedUpPostEvent, ItemPlace, ItemResource, ItemStack,
-    ItemTooltipEvent, LeftClickBlockEvent, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef,
-    MenuReplace, MenuSlotBacking, PlayerRef, RegisterCommandsEvent, Registrar, RegistrationContext,
-    RightClickBlockEvent, RunModCommandEvent, ServerHost, Tag, TagsUpdatedEvent, Text,
-    TooltipEvent, UseItemEvent,
+    ConfigPath, CraftingGrid, CraftingRecipeCodec, CraftingRecipeKind, Direction, Flow, Hand,
+    Hooks, Host, HostSide, HostTransaction, ITEMS, Identifier, InteractionResult,
+    InventoryTickEvent, ItemKey, ItemPart, ItemPickedUpPartialEvent, ItemPickedUpPostEvent,
+    ItemPlace, ItemResource, ItemSpawnEvent, ItemStack, ItemTooltipEvent, LeftClickBlockEvent,
+    LevelRef, MenuClickedEvent, MenuClosedEvent, MenuRef, MenuReplace, MenuSlotBacking, PlayerRef,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RightClickBlockEvent,
+    RunModCommandEvent, ServerHost, Tag, TagsUpdatedEvent, Text, TooltipEvent, UseItemEvent,
 };
 
 use crate::runtime::{
-    Action, COMPONENT, Contents, CursorStack, Entry, MenuButton, MenuMove, PickupAbsorb, QuickMove,
-    Tier, TitleRefresh, UNKNOWN_UUID, UUID_COMPONENT, advanced_id_line, container_allows_transfer,
-    id_line_insert_index, is_unit, is_uuid, menu_click_plan, menu_rows, quick_move_out_plan,
-    slot_for_carried_uuid, tier_of, title_refresh, tooltip_lines, uuid_or_mint,
+    Action, COMPONENT, Contents, CursorStack, DragKind, DragStep, Entry, MENU_PAGE_SLOTS,
+    MenuButton, MenuMove, PickupAbsorb, QuickMove, QuickMoveIn, RecoverPlan, RegistryAccess, Tier,
+    TitleRefresh, UNKNOWN_UUID, UUID_COMPONENT, UnitLocation, advanced_id_line,
+    container_allows_transfer, drag_shares, drag_step, id_line_insert_index, is_unit, is_uuid,
+    menu_click_plan, menu_pages, menu_rows, quick_move_in_plan, quick_move_out_plan, recover_plan,
+    registry_listing_lines, registry_listing_lines_filtered, registry_lookup, registry_touch,
+    registry_with, slot_for_carried_uuid, tier_of, title_refresh, tooltip_lines, uuid_or_mint,
 };
 
 /// What the unit says when the clicked container is locked against it.
@@ -58,12 +69,17 @@ const KEY_ITEM: &str = "id";
 const KEY_COUNT: &str = "count";
 
 /// The usage text.
-const HELP: [&str; 6] = [
+const HELP: [&str; 11] = [
     "/psu list            the held unit's slots and counts",
     "/psu list <uuid>     a carried unit's slots and counts, by its UUID",
     "/psu put <item> [n]  move n (1) plain items from your inventory in",
     "/psu open            open the held unit's menu",
     "/psu open <uuid>     open a carried unit's menu by its UUID",
+    "/psu recover <uuid>  recover a dropped unit by its UUID (permission 1)",
+    "/psu registry        the world registry listing (permission 1)",
+    "/psu registry firstOpenedBy <player>  units first opened by that player",
+    "/psu registry lastOpenedBy <player>   units last opened by that player",
+    "/psu page <n>        turn the open unit menu to page n",
     "/psu help            this text",
 ];
 
@@ -240,15 +256,29 @@ impl Hooks for Mod {
     }
 
     /// Declares `/psu list|put|open|help`: the screen's insert/read half, for the slice.
+    /// `/psu recover` reaches the world registry, not only the caller's
+    /// inventory, so it carries upstream's permission 1; the carried-only
+    /// usages stay level 0 as already recorded.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         for usage in [
             "psu list [uuid:word]",
             "psu put <item:item> [count:integer]",
             "psu open [uuid:word]",
+            "psu page <page:integer>",
             "psu help",
         ] {
             event.commands.push(Command::new(usage));
         }
+        event
+            .commands
+            .push(Command::op("psu recover [uuid:word]", 1));
+        event.commands.push(Command::op("psu registry", 1));
+        event
+            .commands
+            .push(Command::op("psu registry firstOpenedBy <player:word>", 1));
+        event
+            .commands
+            .push(Command::op("psu registry lastOpenedBy <player:word>", 1));
     }
 
     /// Runs a `/psu` usage for the player who typed it, whose held stack is in
@@ -287,6 +317,19 @@ impl Hooks for Mod {
                     vec![UNKNOWN_UUID.to_owned()]
                 }
             }
+            Action::Page { page } => page_lines(host, player, page),
+            Action::RecoverByUuid { uuid } => recover(host, player, &uuid),
+            Action::RegistryList => registry_listing_lines(&registry_text(&*host)),
+            Action::RegistryFirstOpenedBy { player } => registry_listing_lines_filtered(
+                &registry_text(&*host),
+                RegistryAccess::First,
+                &player,
+            ),
+            Action::RegistryLastOpenedBy { player } => registry_listing_lines_filtered(
+                &registry_text(&*host),
+                RegistryAccess::Last,
+                &player,
+            ),
             Action::Unknown => return Flow::Continue,
         };
         for line in lines {
@@ -297,14 +340,17 @@ impl Hooks for Mod {
 
     /// A pickup click in a menu: executed against the unit or the inventory
     /// slot it hit when the menu is one this mod opened (the pin's menus move
-    /// nothing themselves). Other click modes are a recorded gap.
+    /// nothing themselves). Quick-move clicks (mode 1) deposit or give out
+    /// per `on_menu_clicked`; the remaining modes are a recorded gap.
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut MenuClickedEvent) {
         on_menu_clicked(host, event);
     }
 
-    /// A menu closed: forget the window if it was the unit's.
+    /// A menu closed: forget the window if it was the unit's (and any drag
+    /// it had in progress).
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut MenuClosedEvent) {
         forget_open(event.uuid, event.window);
+        drag_forget(event.uuid, event.window);
         let _ = host;
     }
 
@@ -331,6 +377,42 @@ impl Hooks for Mod {
         let on_ground = event.remaining.as_ref().map_or(0, ItemStack::count);
         let taken = event.original.count().saturating_sub(on_ground);
         on_item_picked_up(host, event.player, event.original, taken, event.remaining);
+    }
+
+    /// A dropped item entity joined a level: when the stack is a known
+    /// unit, its registry location becomes where it now lies, so
+    /// `/psu recover` can find the exact stack again (upstream's
+    /// `StorageManager` records the unit; the stack here carries its own
+    /// contents, so the location is what the registry must keep).
+    fn item_spawn(&self, host: &mut dyn ServerHost, event: &mut ItemSpawnEvent<'_>) {
+        if tier_of(event.item).is_none() {
+            return;
+        }
+        for level in host.levels().list_levels() {
+            let Some(entities) = level.item_entities(&*host) else {
+                continue;
+            };
+            let hit = entities
+                .iter()
+                .find(|(entity, _)| entity.id() == event.entity);
+            let Some((_, stack)) = hit else {
+                continue;
+            };
+            let Some(uuid) = stack.get(&UuidComponent) else {
+                return;
+            };
+            record_location(
+                host,
+                &uuid,
+                &UnitLocation::Dropped {
+                    dimension: host.dimension().to_owned(),
+                    x: event.pos[0],
+                    y: event.pos[1],
+                    z: event.pos[2],
+                },
+            );
+            return;
+        }
     }
 }
 
@@ -736,6 +818,34 @@ fn action_of(invocation: &CommandInvocation, host: &dyn mod_api::Host) -> Option
             }
             Some(_) => None,
         },
+        Some("page") => match invocation.argument("page") {
+            Some(CommandArgumentValue::Integer(page)) if *page >= 0 => Some(Action::Page {
+                page: usize::try_from(*page).unwrap_or(0),
+            }),
+            _ => None,
+        },
+        Some("recover") => match invocation.argument("uuid") {
+            Some(CommandArgumentValue::String(uuid)) => {
+                Some(Action::RecoverByUuid { uuid: uuid.clone() })
+            }
+            _ => None,
+        },
+        Some("registry") => match invocation.literals.get(2).map(String::as_str) {
+            None => Some(Action::RegistryList),
+            Some("firstOpenedBy") => match invocation.argument("player") {
+                Some(CommandArgumentValue::String(player)) => Some(Action::RegistryFirstOpenedBy {
+                    player: player.clone(),
+                }),
+                _ => None,
+            },
+            Some("lastOpenedBy") => match invocation.argument("player") {
+                Some(CommandArgumentValue::String(player)) => Some(Action::RegistryLastOpenedBy {
+                    player: player.clone(),
+                }),
+                _ => None,
+            },
+            Some(_) => None,
+        },
         Some("help") | None => Some(Action::Help),
         Some("put") => {
             let item = match invocation.argument("item")? {
@@ -792,17 +902,25 @@ struct OpenMenu {
     window: i32,
     /// The inventory slot (`inventory_slots` numbering) holding the unit.
     slot: u32,
+    /// Which menu page is shown, zero-based: page 2 of a tier-4 unit shows
+    /// slots 54..63. Clicks map through it, and the in-place refresh keeps it.
+    page: usize,
 }
 
 /// The menus this mod has open, by player and window.
 static OPEN_MENUS: std::sync::Mutex<Vec<OpenMenu>> = std::sync::Mutex::new(Vec::new());
 
-fn record_open(uuid: u128, window: i32, slot: u32) {
+fn record_open(uuid: u128, window: i32, slot: u32, page: usize) {
     let mut open = OPEN_MENUS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|menu| !(menu.uuid == uuid && menu.window == window));
-    open.push(OpenMenu { uuid, window, slot });
+    open.push(OpenMenu {
+        uuid,
+        window,
+        slot,
+        page,
+    });
 }
 
 fn forget_open(uuid: u128, window: i32) {
@@ -812,13 +930,26 @@ fn forget_open(uuid: u128, window: i32) {
     open.retain(|menu| !(menu.uuid == uuid && menu.window == window));
 }
 
-fn open_slot(uuid: u128, window: i32) -> Option<u32> {
+/// The unit slot and page of an open menu, by player and window.
+fn open_record(uuid: u128, window: i32) -> Option<(u32, usize)> {
     let open = OPEN_MENUS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     open.iter()
         .find(|menu| menu.uuid == uuid && menu.window == window)
-        .map(|menu| menu.slot)
+        .map(|menu| (menu.slot, menu.page))
+}
+
+/// The inventory slot of the player's newest open unit menu, for the
+/// `/psu page` turn: the page command re-opens that unit.
+fn open_record_slot(uuid: u128) -> Option<(u32, i32)> {
+    let open = OPEN_MENUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    open.iter()
+        .rev()
+        .find(|menu| menu.uuid == uuid)
+        .map(|menu| (menu.slot, menu.window))
 }
 
 /// Whether this mod has a unit menu open for the player (upstream's pickup
@@ -831,6 +962,86 @@ fn has_open_menu(host: &dyn ServerHost, uuid: u128) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|menu| menu.uuid == uuid && host.menu(uuid, menu.window).is_some())
+}
+
+/// A slot a quick-craft drag passed over: one of the unit's own menu cells,
+/// or one of the player's inventory slots shown below them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTarget {
+    /// A unit slot (absolute: the page at add time is already added).
+    Unit(usize),
+    /// A player menu slot, by its index in the menu.
+    Player(usize),
+}
+
+/// A quick-craft drag in progress over an open unit menu: the window and the
+/// unit it acts on (the window's open record), the kind its start header
+/// named, and the slots its add steps collected. A drag is several
+/// `menu_clicked` calls (start, one add per hovered cell, end), so its state
+/// lives between them here, never in a click.
+struct OpenDrag {
+    /// The player whose drag it is.
+    uuid: u128,
+    /// The window it started on.
+    window: i32,
+    /// The inventory slot holding the unit.
+    inv_slot: u32,
+    /// What the start header named: vanilla's split or single drag.
+    kind: DragKind,
+    /// The slots collected, in drag order: unit cells and player slots alike
+    /// (vanilla splits the cursor over every collected slot).
+    slots: Vec<DragTarget>,
+}
+
+/// The drags in progress, by player and window.
+static DRAGS: std::sync::Mutex<Vec<OpenDrag>> = std::sync::Mutex::new(Vec::new());
+
+/// Starts (or restarts) the drag for `(uuid, window)` with an empty slot list.
+fn drag_start(uuid: u128, window: i32, inv_slot: u32, kind: DragKind) {
+    let mut drags = DRAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drags.retain(|drag| !(drag.uuid == uuid && drag.window == window));
+    drags.push(OpenDrag {
+        uuid,
+        window,
+        inv_slot,
+        kind,
+        slots: Vec::new(),
+    });
+}
+
+/// Adds a slot to the drag in progress, once.
+fn drag_add(uuid: u128, window: i32, slot: DragTarget) {
+    let mut drags = DRAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(drag) = drags
+        .iter_mut()
+        .find(|drag| drag.uuid == uuid && drag.window == window)
+        && !drag.slots.contains(&slot)
+    {
+        drag.slots.push(slot);
+    }
+}
+
+/// Ends the drag: its collected state, if one was in progress.
+fn drag_take(uuid: u128, window: i32) -> Option<OpenDrag> {
+    let mut drags = DRAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = drags
+        .iter()
+        .position(|drag| drag.uuid == uuid && drag.window == window)?;
+    Some(drags.remove(at))
+}
+
+/// Drops the drag of a menu that closed (or whose start was refused).
+fn drag_forget(uuid: u128, window: i32) {
+    let mut drags = DRAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drags.retain(|drag| !(drag.uuid == uuid && drag.window == window));
 }
 
 /// Pickup absorption, heard after vanilla's `Inventory.add` took `taken` of
@@ -861,6 +1072,21 @@ fn on_item_picked_up(
     }
     let total = original.count();
     let id = original.item().id(&*host);
+    // A picked-up unit itself is carried again from this tick on: record
+    // it before the absorption stand-downs below (location bookkeeping,
+    // not absorption — upstream's Pre listener stands down for the
+    // absorption only).
+    if tier_of(&id).is_some()
+        && let Some(unit_uuid) = original.get(&UuidComponent)
+    {
+        record_location(
+            host,
+            &unit_uuid,
+            &UnitLocation::Carried {
+                player: uuid_string(uuid),
+            },
+        );
+    }
     let plain = original.damage() == 0 && original.components().is_none();
     if !plain || taken == 0 || total == 0 || is_unit(&id) {
         return;
@@ -989,28 +1215,42 @@ const TOOLTIP_GRAY: u32 = 0xFFAA_AAAA;
 impl ItemPart for UnitItem {
     /// The lazy mint (upstream `getData`): a unit carried in a player
     /// inventory without a UUID — freshly crafted, given or looted — gains
-    /// one on its first tick there, and keeps it for good after that.
+    /// one on its first tick there, and keeps it for good after that. The
+    /// same tick records the unit in the world registry as carried by
+    /// this player (upstream's `getOrCreateStorage` on mint/use), so a
+    /// unit later dropped is known to the registry before it is lost.
     fn inventory_tick(&self, host: &mut dyn ServerHost, event: &mut InventoryTickEvent<'_>) {
-        if event
-            .stack
-            .get(&UuidComponent)
-            .is_some_and(|uuid| is_uuid(&uuid))
-        {
-            return;
-        }
         let Some(player) = host.players().acting_player() else {
             return;
         };
-        let place = ItemPlace::PlayerSlot {
-            player: player.uuid(),
-            slot: event.slot,
+        let existing = event.stack.get(&UuidComponent).filter(|uuid| is_uuid(uuid));
+        let minted_now = existing.is_none();
+        let uuid = match &existing {
+            Some(uuid) => uuid.clone(),
+            None => {
+                let minted = uuid_or_mint(None, mint_entropy());
+                let place = ItemPlace::PlayerSlot {
+                    player: player.uuid(),
+                    slot: event.slot,
+                };
+                let _ = host.transaction(|host, tx| {
+                    Ok::<bool, ()>(place.edit(host, tx, |stack| {
+                        let _ = stack.set(&UuidComponent, minted.clone());
+                    }))
+                });
+                minted
+            }
         };
-        let minted = uuid_or_mint(None, mint_entropy());
-        let _ = host.transaction(|host, tx| {
-            Ok::<bool, ()>(place.edit(host, tx, |stack| {
-                let _ = stack.set(&UuidComponent, minted.clone());
-            }))
-        });
+        let location = UnitLocation::Carried {
+            player: uuid_string(player.uuid()),
+        };
+        if minted_now {
+            // The mint is this unit's first access: it sets the access
+            // metadata (first = last) alongside the location record.
+            record_access(host, player, &uuid, &location);
+        } else {
+            record_location(host, &uuid, &location);
+        }
     }
 
     /// The unit's own tooltip lines (upstream's `appendHoverText`): detailed
@@ -1045,12 +1285,170 @@ impl ItemPart for UnitItem {
     }
 }
 
+/// The world unit registry's file, in this save's `horizon-mod-data/
+/// pocketstorage/` (`ServerHost::world_data_files`, copied and backed up
+/// with the save): one `{uuid} carried|dropped …` line per minted unit —
+/// the `StorageManager` map upstream keeps as SavedData, in the text form
+/// this port's other saved state avoids needing a codec for.
+const REGISTRY_FILE: &str = "units.txt";
+
+/// The registry text as last loaded or written by this process (`None`
+/// until first use: the file is read once, then kept in step in memory).
+static UNIT_REGISTRY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The registry text, loaded from the save's data file on first use (an
+/// absent or unreadable file is an empty registry, as a fresh world's
+/// `StorageManager` is).
+fn registry_text(host: &dyn ServerHost) -> String {
+    let mut cache = UNIT_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.is_none() {
+        let loaded = ConfigPath::new(REGISTRY_FILE)
+            .ok()
+            .and_then(|path| host.world_data_files().read(&path).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        *cache = Some(loaded);
+    }
+    cache.clone().unwrap_or_default()
+}
+
+/// Records `uuid`'s location in the registry file (upstream's
+/// `getOrCreateStorage` on mint/use): unchanged locations cost no write,
+/// and a refused write leaves the cached text as it was, so the next use
+/// retries the record.
+fn record_location(host: &dyn ServerHost, uuid: &str, location: &UnitLocation) {
+    if !is_uuid(uuid) {
+        return;
+    }
+    let text = registry_text(host);
+    if registry_lookup(&text, uuid).as_ref() == Some(location) {
+        return;
+    }
+    write_registry(host, &registry_with(&text, uuid, location));
+}
+
+/// Records `uuid`'s location and touches its access metadata for
+/// `player` (upstream's `updateAccessRecords` at mint/open): the
+/// player's stable name (`PlayerRef::name`) and the level's game time.
+/// A name the whitespace format cannot carry falls back to the
+/// player's UUID string, the same identity the location records.
+fn record_access(host: &dyn ServerHost, player: PlayerRef, uuid: &str, location: &UnitLocation) {
+    if !is_uuid(uuid) {
+        return;
+    }
+    let name = player
+        .name(host)
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+        .unwrap_or_else(|| uuid_string(player.uuid()));
+    let tick = player
+        .level(host)
+        .and_then(|level| level.game_time(host))
+        .unwrap_or(0);
+    let text = registry_text(host);
+    let next = registry_touch(&text, uuid, location, &name, tick);
+    if next != text {
+        write_registry(host, &next);
+    }
+}
+
+/// Writes the registry text to the save's data file and keeps the
+/// in-memory cache in step; a refused write leaves the cache as it
+/// was, so the next record retries.
+fn write_registry(host: &dyn ServerHost, next: &str) {
+    let Ok(path) = ConfigPath::new(REGISTRY_FILE) else {
+        return;
+    };
+    if host
+        .world_data_files()
+        .write(&path, next.as_bytes())
+        .is_ok()
+    {
+        let mut cache = UNIT_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(next.to_owned());
+    }
+}
+
+/// A player UUID (the `u128` the host keys players by) in the canonical
+/// text form the registry and the unit UUIDs themselves use.
+fn uuid_string(value: u128) -> String {
+    let hex = format!("{value:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// `/psu recover <uuid>` (upstream's `Recover`): the registry knows the
+/// unit and the caller does not carry it, so the dropped stack itself —
+/// contents and UUID exactly as it lay — is given to the caller and its
+/// ground entity discarded. Upstream mints a fresh stack whose handler
+/// resolves through the shared registry entry; here the contents ride
+/// the stack, so the recovered stack is the dropped one (one physical
+/// unit, never a copy): a carried unit is refused, and a uuid whose
+/// dropped stack is nowhere loaded is refused as unknown.
+fn recover(host: &mut dyn ServerHost, player: PlayerRef, requested: &str) -> Vec<String> {
+    let text = registry_text(host);
+    let known = registry_lookup(&text, requested);
+    let carried = carried_unit_for_uuid(host, player, requested).is_some();
+    if recover_plan(requested, known.as_ref(), carried) != RecoverPlan::Recover {
+        return vec![UNKNOWN_UUID.to_owned()];
+    }
+    let mut found = None;
+    for level in host.levels().list_levels() {
+        let Some(entities) = level.item_entities(&*host) else {
+            continue;
+        };
+        found = entities.iter().find_map(|(entity, stack)| {
+            (tier_of(&stack.item().id(&*host)).is_some()
+                && stack.get(&UuidComponent).as_deref() == Some(requested))
+            .then(|| (*entity, stack.clone()))
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((entity, stack)) = found else {
+        return vec![UNKNOWN_UUID.to_owned()];
+    };
+    if !give_stack(host, player, &stack) {
+        return vec!["Your inventory is full.".to_owned()];
+    }
+    let _ = entity.discard(host);
+    record_location(
+        host,
+        requested,
+        &UnitLocation::Carried {
+            player: uuid_string(player.uuid()),
+        },
+    );
+    vec!["Recovered the unit.".to_owned()]
+}
+
+/// Gives the whole `stack` (components and all) into the player's
+/// inventory; `false` when no slot takes it, so the caller leaves the
+/// ground stack where it lay. The insert route is the one quick-move
+/// out already proves in game: its resource is the stack itself, so the
+/// recovered unit lands with its contents and UUID component intact (a
+/// place `edit` onto an empty slot is refused by the game, measured).
+fn give_stack(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack) -> bool {
+    insert_into_inventory(host, player.uuid(), stack, 1) == 1
+}
+
 /// `/psu open <uuid>`: the menu of the carried unit with that UUID
-/// (upstream's by-UUID open, narrowed to the caller's own inventory — this
-/// port has no world `StorageManager`, so a unit nobody carries is simply
-/// unknown). The scan reads every inventory slot's unit UUID; the pure
-/// match decides the slot, and the menu opens exactly as the held unit's
-/// does, bound to that slot so its clicks move that unit's contents.
+/// (upstream's by-UUID open, narrowed to the caller's own inventory — a
+/// unit nobody carries opens nothing here; `/psu recover` is the command
+/// that reaches a dropped one). The scan reads every inventory slot's
+/// unit UUID; the pure match decides the slot, and the menu opens
+/// exactly as the held unit's does, bound to that slot so its clicks
+/// move that unit's contents.
 fn open_carried_menu(host: &mut dyn ServerHost, player: PlayerRef, requested: &str) -> bool {
     let Some((slot, stack)) = carried_unit_for_uuid(host, player, requested) else {
         return false;
@@ -1098,6 +1496,78 @@ fn open_held_menu(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
     open_unit_menu(host, player, slot, &stack)
 }
 
+/// `/psu page <n>`: turn the player's open unit menu to page `n` (one-based),
+/// or open the held unit's menu there when none is open. The page lives in the
+/// open record, so every later click maps through it and each in-place refresh
+/// keeps it. An out-of-range page, a missing unit and a carried stack that
+/// cannot ride the re-open are refused with a parsed line instead of a silent
+/// half-turn.
+fn page_lines(host: &mut dyn ServerHost, player: PlayerRef, page: usize) -> Vec<String> {
+    let open = open_record_slot(player.uuid())
+        .filter(|(_, window)| host.menu(player.uuid(), *window).is_some());
+    let (inv_slot, window) = match open {
+        Some((slot, window)) => (slot, Some(window)),
+        None => {
+            let Some(slot) = player
+                .selected_slot(&*host)
+                .and_then(|selected| u32::try_from(selected).ok())
+            else {
+                return vec!["Hold a Pocket Storage Unit first.".to_owned()];
+            };
+            (slot, None)
+        }
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        if let Some(window) = window {
+            forget_open(player.uuid(), window);
+        }
+        return vec!["Hold a Pocket Storage Unit first.".to_owned()];
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return vec!["Hold a Pocket Storage Unit first.".to_owned()];
+    };
+    let pages = menu_pages(tier.slots);
+    if page < 1 || page > pages {
+        return vec![format!("Page {page} is out of range (1 to {pages}).")];
+    }
+    let contents = read_contents(&stack, tier);
+    match window {
+        Some(window) => {
+            // The turn re-opens the menu in place; a carried stack that cannot
+            // ride a fresh cursor would make that a half-turn, so refuse first.
+            let carried = host
+                .menu(player.uuid(), window)
+                .and_then(|menu| menu.carried(&*host).flatten());
+            let shape = carried.as_ref().map(|stack| {
+                (
+                    stack.count(),
+                    host.max_stack_size(stack.item()).unwrap_or(64),
+                )
+            });
+            if matches!(title_refresh(&contents, shape), TitleRefresh::KeepTitle) {
+                return vec!["Put the carried stack down before turning the page.".to_owned()];
+            }
+            refresh_menu(
+                host,
+                player.uuid(),
+                window,
+                inv_slot,
+                tier,
+                &contents,
+                page - 1,
+            );
+            Vec::new()
+        }
+        None => {
+            if open_unit_menu_page(host, player, inv_slot, &stack, page - 1) {
+                Vec::new()
+            } else {
+                vec!["Hold a Pocket Storage Unit first.".to_owned()]
+            }
+        }
+    }
+}
+
 /// Opens the unit at inventory `slot` as a chest-rows menu showing its slots,
 /// and records the window so its clicks are executed here.
 fn open_unit_menu(
@@ -1106,6 +1576,19 @@ fn open_unit_menu(
     slot: u32,
     stack: &ItemStack,
 ) -> bool {
+    open_unit_menu_page(host, player, slot, stack, 0)
+}
+
+/// Opens the unit at inventory `slot` as a chest-rows menu showing page
+/// `page` (zero-based) of its slots, and records the window and page so its
+/// clicks are executed here against the right unit slots.
+fn open_unit_menu_page(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    slot: u32,
+    stack: &ItemStack,
+    page: usize,
+) -> bool {
     let Some(tier) = tier_of(&stack.item().id(&*host)) else {
         return false;
     };
@@ -1113,24 +1596,38 @@ fn open_unit_menu(
     let opened = host.open_menu(
         player.uuid(),
         menu_rows(tier.slots),
-        Text::literal(contents.menu_title()),
-        menu_items(&*host, &contents),
+        Text::literal(contents.menu_title_page(page)),
+        menu_items(&*host, &contents, page),
         MenuReplace::CloseFirst,
     );
     match opened {
         Ok(Some(window)) => {
-            record_open(player.uuid(), window, slot);
+            record_open(player.uuid(), window, slot, page);
+            // Opening a unit is its access (upstream's `openGUI` is the
+            // one `updateAccessRecords` call site): touch the metadata
+            // for the stack actually opened.
+            if let Some(unit_uuid) = stack.get(&UuidComponent) {
+                record_access(
+                    host,
+                    player,
+                    &unit_uuid,
+                    &UnitLocation::Carried {
+                        player: uuid_string(player.uuid()),
+                    },
+                );
+            }
             true
         }
         _ => false,
     }
 }
 
-/// The stacks the menu's slots show: the unit's kinds in slot order, each
-/// count capped at its item's stack size (see the section note above).
-fn menu_items(host: &dyn Host, contents: &Contents) -> Vec<Option<ItemStack>> {
+/// The stacks the menu's slots show: the unit's kinds on `page` in slot
+/// order, each count capped at its item's stack size (see the section note
+/// above).
+fn menu_items(host: &dyn Host, contents: &Contents, page: usize) -> Vec<Option<ItemStack>> {
     contents
-        .menu_view()
+        .menu_view_page(page)
         .iter()
         .map(|entry| {
             entry.as_ref().and_then(|entry| {
@@ -1161,6 +1658,7 @@ fn refresh_menu(
     inv_slot: u32,
     tier: Tier,
     contents: &Contents,
+    page: usize,
 ) {
     let old_menu = host.menu(uuid, window);
     let carried = old_menu
@@ -1170,10 +1668,12 @@ fn refresh_menu(
         let max_stack = host.max_stack_size(stack.item()).unwrap_or(64);
         (stack.count(), max_stack)
     });
-    let TitleRefresh::ReopenInPlace { title } = title_refresh(contents, carried_shape) else {
-        let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+    let TitleRefresh::ReopenInPlace { .. } = title_refresh(contents, carried_shape) else {
+        let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents, page));
         return;
     };
+    // The re-opened menu carries the page-aware title, not the plain totals.
+    let title = contents.menu_title_page(page);
     // Lift the carried stack off the old cursor, or the re-open's close
     // returns it to the inventory. A short lift puts what moved straight
     // back and keeps the old title instead.
@@ -1190,7 +1690,7 @@ fn refresh_menu(
                     Ok::<u32, ()>(place.insert(host, tx, &resource, lifted))
                 });
             }
-            let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents));
+            let _ = host.menu_set_items(uuid, window, menu_items(&*host, contents, page));
             return;
         }
     }
@@ -1198,7 +1698,7 @@ fn refresh_menu(
         uuid,
         menu_rows(tier.slots),
         Text::literal(title),
-        menu_items(&*host, contents),
+        menu_items(&*host, contents, page),
         MenuReplace::InPlace,
     );
     let Ok(Some(new_window)) = opened else {
@@ -1209,7 +1709,7 @@ fn refresh_menu(
         return;
     };
     forget_open(uuid, window);
-    record_open(uuid, new_window, inv_slot);
+    record_open(uuid, new_window, inv_slot, page);
     if let Some(stack) = &carried {
         let count = stack.count();
         let resource = ItemResource::of(stack);
@@ -1229,7 +1729,7 @@ fn refresh_menu(
     // native menu's tick sync does not re-send the cursor on its own, so
     // re-send the whole contents once: the full-content packet is the one
     // that carries the restored stack to the client's screen.
-    let _ = host.menu_set_items(uuid, new_window, menu_items(&*host, contents));
+    let _ = host.menu_set_items(uuid, new_window, menu_items(&*host, contents, page));
 }
 
 /// Puts `amount` of `stack` into the player's own inventory slots, merging
@@ -1303,18 +1803,49 @@ fn write_unit_slot(
     player.set_inventory_slot(host, slot, Some(stack)).is_ok()
 }
 
+/// One click on the open unit menu, resolved once: the player and window, the
+/// menu, the inventory slot holding the unit, and the page the clicked cell is
+/// on. The cell's unit slot is derived ([`MenuClick::unit_slot`]) so a page and
+/// its cells can never disagree.
+#[derive(Clone, Copy)]
+struct MenuClick {
+    /// The player whose menu it is.
+    uuid: u128,
+    /// The window `open_menu` returned.
+    window: i32,
+    /// The menu itself, for its cursor and slots.
+    menu: MenuRef,
+    /// The inventory slot (`inventory_slots` numbering) holding the unit.
+    inv_slot: u32,
+    /// The page shown, zero-based: the clicked cell is on it.
+    page: usize,
+}
+
+impl MenuClick {
+    /// The unit slot the menu cell `index` shows on this page.
+    fn unit_slot(self, index: usize) -> usize {
+        self.page * MENU_PAGE_SLOTS + index
+    }
+}
+
 /// A click in an open menu, by ClickType id: a pickup click (mode 0) is
 /// executed — against the unit for a menu slot, as vanilla's pickup between
 /// the slot and the cursor for a player slot. A quick-move click (mode 1) on
 /// a unit slot gives that slot's stack to the player's inventory (upstream's
-/// custom-GUI shift-give); on a player slot it moves nothing this slice
-/// (quick-move in is deferred in the gate log). Swap is refused upstream
-/// outright, so mode 2 moving nothing is faithful; drag, clone and throw
-/// are not carried (gate). Clicks in any other menu move nothing here.
+/// custom-GUI shift-give); on a player slot it deposits what fits into the
+/// unit and leaves the remainder in that slot (upstream's vanilla
+/// `quickMoveStack` order, without its allowVoid destruction). Swap is
+/// refused upstream outright, so mode 2 moving nothing is faithful; a drag
+/// (mode 5) is distributed by [`on_drag_click`]; clone and throw are not
+/// carried (gate). Clicks in any other menu move nothing here.
 fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
-    let Some(slot) = open_slot(event.uuid, event.window) else {
+    let Some((slot, page)) = open_record(event.uuid, event.window) else {
         return;
     };
+    if event.mode == 5 {
+        on_drag_click(host, event, slot, page);
+        return;
+    }
     if (event.mode != 0 && event.mode != 1) || event.slot < 0 {
         return;
     }
@@ -1331,25 +1862,283 @@ fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
         MenuButton::Left
     };
     match menu.slot_backing(&*host, index) {
-        Some(MenuSlotBacking::Native(unit_slot)) => {
+        Some(MenuSlotBacking::Native(index)) => {
+            // The menu's cell `index` is unit slot `page * 54 + index`: page 2
+            // of tier 4 starts at unit slot 54. A cell past the tier is
+            // padding, and the plans below move nothing for it.
+            let click = MenuClick {
+                uuid: event.uuid,
+                window: event.window,
+                menu,
+                inv_slot: slot,
+                page,
+            };
+            let unit_slot = click.unit_slot(index);
             if event.mode == 1 {
-                unit_quick_move_out(host, event.uuid, event.window, menu, slot, unit_slot);
+                unit_quick_move_out(host, click, unit_slot);
             } else {
-                unit_menu_click(
-                    host,
+                unit_menu_click(host, click, unit_slot, button);
+            }
+        }
+        Some(MenuSlotBacking::Player(_)) if event.mode == 1 => {
+            unit_quick_move_in(
+                host,
+                MenuClick {
+                    uuid: event.uuid,
+                    window: event.window,
+                    menu,
+                    inv_slot: slot,
+                    page,
+                },
+                index,
+            );
+        }
+        Some(MenuSlotBacking::Player(_)) if event.mode == 0 => {
+            player_menu_click(host, menu, index, button);
+            // The click moved the server's cursor, and the client's cursor
+            // comes only from a menu resend (the click's own resend ran
+            // before the move): re-send the whole contents, which carries the
+            // cursor, so a following click or drag sees the stack it holds.
+            if let Some(player) = host.player(event.uuid)
+                && let Some(stack) = unit_at_slot(&*host, player, slot)
+                && let Some(tier) = tier_of(&stack.item().id(&*host))
+            {
+                let contents = read_contents(&stack, tier);
+                let _ = host.menu_set_items(
                     event.uuid,
                     event.window,
-                    menu,
-                    slot,
-                    unit_slot,
-                    button,
+                    menu_items(&*host, &contents, page),
                 );
             }
         }
-        Some(MenuSlotBacking::Player(_)) if event.mode == 0 => {
-            player_menu_click(host, menu, index, button)
-        }
         _ => {}
+    }
+}
+
+/// The steps of a drag (`ClickType.QUICK_CRAFT`, mode 5) over the unit's
+/// menu: a start records the kind when the cursor holds a plain item the unit
+/// could store; an add collects the slot under the dragged cell (the unit
+/// slot on the page at that moment, or the player's own menu slot); an end
+/// splits the cursor over the collected slots through [`drag_shares`]
+/// (vanilla's even split or one per slot, each capped by its room). A drag of
+/// one unit slot is vanilla's plain pickup click on it.
+fn on_drag_click(host: &mut dyn ServerHost, event: &MenuClickedEvent, inv_slot: u32, page: usize) {
+    let Some(step) = drag_step(event.button) else {
+        drag_forget(event.uuid, event.window);
+        return;
+    };
+    match step {
+        DragStep::Start(kind) => {
+            let Some(menu) = host.menu(event.uuid, event.window) else {
+                forget_open(event.uuid, event.window);
+                return;
+            };
+            let Some(carried) = menu.carried(&*host).flatten() else {
+                drag_forget(event.uuid, event.window);
+                return;
+            };
+            let id = carried.item().id(&*host);
+            let plain = carried.damage() == 0 && carried.components().is_none();
+            if !plain || is_unit(&id) || carried.count() == 0 {
+                drag_forget(event.uuid, event.window);
+                return;
+            }
+            drag_start(event.uuid, event.window, inv_slot, kind);
+        }
+        DragStep::Add => {
+            let Ok(index) = usize::try_from(event.slot) else {
+                return;
+            };
+            let Some(menu) = host.menu(event.uuid, event.window) else {
+                forget_open(event.uuid, event.window);
+                return;
+            };
+            match menu.slot_backing(&*host, index) {
+                // A unit cell is collected as the unit slot it shows on this page.
+                Some(MenuSlotBacking::Native(at)) => drag_add(
+                    event.uuid,
+                    event.window,
+                    DragTarget::Unit(page * MENU_PAGE_SLOTS + at),
+                ),
+                // A player inventory cell is a real menu slot: collected by its
+                // menu index, it takes its share through `ItemPlace::MenuSlot`.
+                Some(MenuSlotBacking::Player(_)) => {
+                    drag_add(event.uuid, event.window, DragTarget::Player(index));
+                }
+                _ => {}
+            }
+        }
+        DragStep::End => {
+            let Some(drag) = drag_take(event.uuid, event.window) else {
+                return;
+            };
+            if drag.slots.is_empty() {
+                return;
+            }
+            if let (1, DragTarget::Unit(unit_slot)) = (drag.slots.len(), drag.slots[0]) {
+                let Some(menu) = host.menu(event.uuid, event.window) else {
+                    forget_open(event.uuid, event.window);
+                    return;
+                };
+                let button = match drag.kind {
+                    DragKind::Split => MenuButton::Left,
+                    DragKind::Single => MenuButton::Right,
+                };
+                unit_menu_click(
+                    host,
+                    MenuClick {
+                        uuid: event.uuid,
+                        window: event.window,
+                        menu,
+                        inv_slot: drag.inv_slot,
+                        page,
+                    },
+                    unit_slot,
+                    button,
+                );
+                return;
+            }
+            finish_drag(host, event.uuid, event.window, page, drag);
+        }
+    }
+}
+
+/// The room one of the player's own menu slots offers a dragged stack: an
+/// empty slot takes up to the item's stack size, a matching plain stack tops
+/// up to it, and anything else takes nothing (the same shape as a unit cell's
+/// [`Contents::drag_room`]).
+fn player_drag_room(host: &dyn Host, menu: MenuRef, index: usize, item: &str) -> u32 {
+    let max = item_key(host, item)
+        .and_then(|key| host.max_stack_size(key))
+        .unwrap_or(64)
+        .max(1);
+    match menu.slot(host, index).flatten() {
+        None => max,
+        Some(stack) => {
+            let matching = stack.item().id(host) == item
+                && stack.damage() == 0
+                && stack.components().is_none();
+            if matching {
+                max.saturating_sub(stack.count())
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Re-sends the whole menu contents (the cursor included) without re-titling:
+/// for a click that moved items but left the unit's totals alone.
+fn resync_menu(host: &mut dyn ServerHost, uuid: u128, window: i32, inv_slot: u32, page: usize) {
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        return;
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return;
+    };
+    let contents = read_contents(&stack, tier);
+    let _ = host.menu_set_items(uuid, window, menu_items(&*host, &contents, page));
+}
+
+/// The end of a multi-slot drag: vanilla splits the cursor over every
+/// collected slot, each capped by its room. A unit cell's share is written
+/// into the unit's component (once, at the end); a player cell's share goes
+/// through its real menu slot, and whatever does not fit stays on the cursor
+/// (nothing is ever destroyed). A refused unit write puts the unit's part
+/// straight back on the cursor; the still-open menu then refreshes under the
+/// new title.
+fn finish_drag(host: &mut dyn ServerHost, uuid: u128, window: i32, page: usize, drag: OpenDrag) {
+    let inv_slot = drag.inv_slot;
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let Some(menu) = host.menu(uuid, window) else {
+        forget_open(uuid, window);
+        return;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        forget_open(uuid, window);
+        return;
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return;
+    };
+    let contents = read_contents(&stack, tier);
+    let Some(carried) = menu.carried(&*host).flatten() else {
+        return;
+    };
+    let item_id = carried.item().id(&*host);
+    let cursor = CursorStack {
+        item: &item_id,
+        count: carried.count(),
+        plain: carried.damage() == 0 && carried.components().is_none(),
+    };
+    if !cursor.plain || cursor.count == 0 || is_unit(cursor.item) {
+        return;
+    }
+    // One room per collected slot, in drag order, over both slot kinds: the
+    // split is vanilla's over the whole drag.
+    let rooms: Vec<u32> = drag
+        .slots
+        .iter()
+        .map(|target| match target {
+            DragTarget::Unit(slot) => contents.drag_room(*slot, cursor.item),
+            DragTarget::Player(index) => player_drag_room(&*host, menu, *index, cursor.item),
+        })
+        .collect();
+    let amounts = drag_shares(cursor.count, &rooms, drag.kind);
+    let resource = ItemResource::of(&carried);
+    let cursor_place = menu.cursor();
+    let mut after = contents.clone();
+    let mut unit_moved = 0u32;
+    for (target, amount) in drag.slots.iter().zip(&amounts) {
+        let DragTarget::Unit(slot) = *target else {
+            continue;
+        };
+        if *amount == 0 {
+            continue;
+        }
+        let taken = host
+            .transaction(|host, tx| {
+                Ok::<u32, ()>(cursor_place.extract(host, tx, &resource, *amount))
+            })
+            .unwrap_or(0);
+        if taken == 0 {
+            continue;
+        }
+        let placed = after.deposit_at(slot, &item_id, taken);
+        unit_moved += placed;
+        if placed < taken {
+            let _ = host.transaction(|host, tx| {
+                Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, taken - placed))
+            });
+        }
+    }
+    if unit_moved > 0 && !write_unit_slot(host, player, inv_slot, &stack, &after) {
+        let _ = host.transaction(|host, tx| {
+            Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, unit_moved))
+        });
+        return;
+    }
+    // The player's own cells come through their real menu slot; the place
+    // caps at the slot's own limit, so a short move leaves the rest carried.
+    for (target, amount) in drag.slots.iter().zip(&amounts) {
+        let DragTarget::Player(index) = *target else {
+            continue;
+        };
+        if *amount == 0 {
+            continue;
+        }
+        let place = ItemPlace::MenuSlot { menu, slot: index };
+        let _ = move_stack(host, &cursor_place, &place, *amount);
+    }
+    if unit_moved > 0 {
+        refresh_menu(host, uuid, window, inv_slot, tier, &after, page);
+    } else {
+        resync_menu(host, uuid, window, inv_slot, page);
     }
 }
 
@@ -1358,14 +2147,14 @@ fn on_menu_clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
 /// into the player's inventory, and only what actually landed leaves the
 /// unit — a refused unit write takes the moved stack back out of the loose
 /// inventory. The view then refreshes under the post-move title.
-fn unit_quick_move_out(
-    host: &mut dyn ServerHost,
-    uuid: u128,
-    window: i32,
-    menu: MenuRef,
-    inv_slot: u32,
-    unit_slot: usize,
-) {
+fn unit_quick_move_out(host: &mut dyn ServerHost, click: MenuClick, unit_slot: usize) {
+    let MenuClick {
+        uuid,
+        window,
+        menu,
+        inv_slot,
+        page,
+    } = click;
     let Some(player) = host.player(uuid) else {
         return;
     };
@@ -1403,10 +2192,70 @@ fn unit_quick_move_out(
     }
     contents.extract(unit_slot, moved);
     if write_unit_slot(host, player, inv_slot, &stack, &contents) {
-        refresh_menu(host, uuid, window, inv_slot, tier, &contents);
+        refresh_menu(host, uuid, window, inv_slot, tier, &contents, page);
     } else {
         let _ = extract_loose(host, player, &entry.item, moved);
         contents.insert(&entry.item, moved);
+    }
+}
+
+/// A quick-move click on one of the player's own menu slots: the pure plan
+/// decides how much the unit takes (matching slot first, else the first
+/// empty slot), that much leaves the clicked slot, and whatever refused
+/// stays there — upstream's `quickMoveStack` order without its allowVoid
+/// destruction of the overflow. A refused unit write puts the taken stack
+/// back into the clicked slot. The view then refreshes under the new title.
+fn unit_quick_move_in(host: &mut dyn ServerHost, click: MenuClick, index: usize) {
+    let MenuClick {
+        uuid,
+        window,
+        menu,
+        inv_slot,
+        page,
+    } = click;
+    let Some(player) = host.player(uuid) else {
+        return;
+    };
+    let Some(stack) = unit_at_slot(&*host, player, inv_slot) else {
+        forget_open(uuid, window);
+        return;
+    };
+    let Some(tier) = tier_of(&stack.item().id(&*host)) else {
+        return;
+    };
+    let mut contents = read_contents(&stack, tier);
+    let Some(held) = menu.slot(&*host, index).flatten() else {
+        return;
+    };
+    let item_id = held.item().id(&*host);
+    let plain = held.damage() == 0 && held.components().is_none();
+    let QuickMoveIn::MoveIn { deposited, .. } =
+        quick_move_in_plan(&contents, &item_id, held.count(), plain)
+    else {
+        return;
+    };
+    let resource = ItemResource::of(&held);
+    let slot_place = ItemPlace::MenuSlot { menu, slot: index };
+    let got = host
+        .transaction(|host, tx| Ok::<u32, ()>(slot_place.extract(host, tx, &resource, deposited)))
+        .unwrap_or(0);
+    if got == 0 {
+        return;
+    }
+    let refused = contents.insert(&item_id, got);
+    let put = got - refused;
+    if refused > 0 {
+        let _ = host
+            .transaction(|host, tx| Ok::<u32, ()>(slot_place.insert(host, tx, &resource, refused)));
+    }
+    if put == 0 {
+        return;
+    }
+    if write_unit_slot(host, player, inv_slot, &stack, &contents) {
+        refresh_menu(host, uuid, window, inv_slot, tier, &contents, page);
+    } else {
+        let _ =
+            host.transaction(|host, tx| Ok::<u32, ()>(slot_place.insert(host, tx, &resource, put)));
     }
 }
 
@@ -1415,13 +2264,17 @@ fn unit_quick_move_out(
 /// write puts the cursor stack back.
 fn unit_menu_click(
     host: &mut dyn ServerHost,
-    uuid: u128,
-    window: i32,
-    menu: MenuRef,
-    inv_slot: u32,
+    click: MenuClick,
     unit_slot: usize,
     button: MenuButton,
 ) {
+    let MenuClick {
+        uuid,
+        window,
+        menu,
+        inv_slot,
+        page,
+    } = click;
     let Some(player) = host.player(uuid) else {
         return;
     };
@@ -1477,7 +2330,7 @@ fn unit_menu_click(
                 });
                 contents.insert(&entry.item, got);
             }
-            refresh_menu(host, uuid, window, inv_slot, tier, &contents);
+            refresh_menu(host, uuid, window, inv_slot, tier, &contents, page);
         }
         MenuMove::Deposit { amount, .. } => {
             let (Some(carried), Some(item_id)) = (carried, carried_id) else {
@@ -1503,7 +2356,7 @@ fn unit_menu_click(
                 return;
             }
             if write_unit_slot(host, player, inv_slot, &stack, &contents) {
-                refresh_menu(host, uuid, window, inv_slot, tier, &contents);
+                refresh_menu(host, uuid, window, inv_slot, tier, &contents, page);
             } else {
                 let _ = host.transaction(|host, tx| {
                     Ok::<u32, ()>(cursor_place.insert(host, tx, &resource, put))

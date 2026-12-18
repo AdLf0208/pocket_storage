@@ -1,13 +1,14 @@
 id = "pocketstorage"
 name = "Pocket Storage"
-version = "0.2.13"
+version = "0.2.20"
 description = """A port of Pocket Storage for Horizon: a tiered item that carries its own
 inventory. Tier 1 holds 8 kinds of item with up to 255 of each (tiers 2-4 are 16 x 4095,
 32 x 65535 and 64 x 1048575). Sneak + right-click a container deposits all but one of each
 held kind; sneak + left-click withdraws the kinds the unit already holds. The contents ride
 the stack's own pocketstorage:contents component, so a saved, thrown or picked-up unit keeps
 everything. Right-click the unit (or /psu open) for its menu: the slots shown,
-one stack at a time in and out by clicking; /psu list|put|help remain. Picking up an item the
+one stack at a time in and out by clicking; /psu list|put|help remain. A tier-4 unit's 64
+slots page through the six-row menu with /psu page <n>. Picking up an item the
 unit already holds puts it straight into that slot, voiding any excess. Holding Shift over a
 unit shows its capacity line and both sneak-click hints. Each unit carries its own pocketstorage:uuid (minted on craft, give or first use, kept across upgrades), shown as ID: <first 8> under advanced tooltips. `/psu open <uuid>` opens a
 carried unit by its UUID and clicks in that menu move that unit, not the held
@@ -15,7 +16,20 @@ one; `/psu list <uuid>` reads a carried unit's exact totals by its UUID
 (unknown UUIDs are refused). A click that moves items re-titles the
 still-open menu to the new totals, with the carried stack staying on the
 cursor. Shift-clicking a menu slot gives that stack (one at a time) to your
-inventory, and the title follows."""
+inventory, and the title follows. Shift-clicking a stack in your inventory
+while the menu is open puts what fits into the unit (matching slot first,
+else an empty slot) and leaves the rest where it was — nothing is ever
+destroyed. Each minted unit is recorded in the save's world unit registry
+(uuid to its last known location, carried or dropped);
+`/psu recover <uuid>` (permission 1) gives a dropped unit back exactly
+as it lay. Minting or opening a unit records who accessed it and when
+(first and last, in the registry line), and `/psu registry` (permission
+1) lists every unit with that access metadata; `/psu registry firstOpenedBy
+<player>` and `/psu registry lastOpenedBy <player>` list only the units
+that player first or last opened, and a name no unit records answers [ ].
+Dragging across the menu's slots spreads the cursor stack vanilla-style
+(an even split, or one per slot on a right drag), each unit slot up to its room and each
+player inventory cell crossed by the same drag through its real slot."""
 authors = ["Flanks255", "AdLf0208"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's

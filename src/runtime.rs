@@ -452,6 +452,48 @@ impl Contents {
             count: entry.count.min(capacity),
         });
     }
+
+    /// The room a drag deposits into `slot`: the matching entry's remaining
+    /// capacity, an empty slot's whole capacity, nothing for another kind or
+    /// a slot past the tier. [`drag_shares`] caps each dragged slot by this.
+    #[must_use]
+    pub fn drag_room(&self, slot: usize, item: &str) -> u32 {
+        match self.slots.get(slot) {
+            None => 0,
+            Some(None) => self.tier.capacity,
+            Some(Some(entry)) if entry.item == item => {
+                self.tier.capacity.saturating_sub(entry.count)
+            }
+            Some(Some(_)) => 0,
+        }
+    }
+
+    /// Puts `count` of `item` into exactly `slot` — the per-slot write a drag
+    /// makes, where [`insert`](Self::insert) chooses its own slot. Capped at
+    /// the tier's capacity. Returns what went in: nothing for a filled slot of
+    /// another kind or for a slot past the tier.
+    pub fn deposit_at(&mut self, slot: usize, item: &str, count: u32) -> u32 {
+        let capacity = self.tier.capacity;
+        let Some(target) = self.slots.get_mut(slot) else {
+            return 0;
+        };
+        if let Some(entry) = target.as_mut() {
+            if entry.item != item {
+                return 0;
+            }
+            let taken = capacity.saturating_sub(entry.count).min(count);
+            entry.count += taken;
+            return taken;
+        }
+        let taken = count.min(capacity);
+        if taken > 0 {
+            *target = Some(Entry {
+                item: item.to_owned(),
+                count: taken,
+            });
+        }
+        taken
+    }
 }
 
 /// What a ground pickup did to a unit: which slot matched, how many of the
@@ -467,13 +509,32 @@ pub struct PickupAbsorb {
 }
 
 /// How many 9-slot rows a menu showing `slots` unit slots needs, at most the
-/// six rows a chest menu has. Tier 4's 64 slots do not fit six rows; its menu
-/// shows the first 54 (the rest need paging the pin has no menu for).
+/// six rows a chest menu has. Tier 4's 64 slots do not fit six rows, so its
+/// menu pages them ([`menu_pages`]).
 #[must_use]
 pub fn menu_rows(slots: usize) -> u8 {
     u8::try_from(slots.div_ceil(9))
         .unwrap_or(u8::MAX)
         .clamp(1, 6)
+}
+
+/// How many unit slots one menu page shows: six chest rows of nine, the
+/// engine's cap on a chest-shaped menu ([`menu_rows`]).
+pub const MENU_PAGE_SLOTS: usize = 54;
+
+/// The menu pages a tier needs: one at least, two for tier 4 (64 slots).
+#[must_use]
+pub fn menu_pages(slots: usize) -> usize {
+    slots.div_ceil(MENU_PAGE_SLOTS).max(1)
+}
+
+/// The unit slots one page shows, `start..end`, with `page` clamped to the
+/// last page so a stale page after emptying never panics.
+#[must_use]
+pub fn menu_page_range(slots: usize, page: usize) -> std::ops::Range<usize> {
+    let page = page.min(menu_pages(slots) - 1);
+    let start = page * MENU_PAGE_SLOTS;
+    start..(start + MENU_PAGE_SLOTS).min(slots)
 }
 
 /// Which mouse button a menu click used.
@@ -610,15 +671,197 @@ pub fn quick_move_out_plan(
     }
 }
 
+/// What a quick-move (shift-click) on one of the player's own menu slots does
+/// to the unit. Upstream's vanilla-menu route (`quickMoveStack` →
+/// `insertItemSlotless(stack, true, true)`) tops up the matching slot, else
+/// takes the first empty slot — and with `allowVoid` destroys whatever does
+/// not fit. The port keeps the order and drops the void: what did not fit
+/// stays in the player slot, so deposited + remainder is the clicked count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickMoveIn {
+    /// Nothing moves: a non-plain or unit stack, an empty count, or no room
+    /// (matching slot full and no empty slot).
+    Nothing,
+    /// Put `deposited` into the unit; `remainder` stays in the player slot.
+    MoveIn {
+        /// How many the unit takes.
+        deposited: u32,
+        /// How many stay in the player slot (never destroyed).
+        remainder: u32,
+    },
+}
+
+/// The move one quick-move click on a player slot makes against the unit:
+/// the matching slot tops up first, else the first empty slot takes what
+/// fits, else nothing. There is no cursor condition — upstream's
+/// `quickMoveStack` route ignores the cursor, unlike the custom-GUI
+/// shift-give that quick-move-out mirrors.
+#[must_use]
+pub fn quick_move_in_plan(contents: &Contents, item: &str, count: u32, plain: bool) -> QuickMoveIn {
+    if !plain || count == 0 || item.is_empty() || is_unit(item) {
+        return QuickMoveIn::Nothing;
+    }
+    let deposited = if contents.has(item) {
+        contents.room(item).min(count)
+    } else if contents.slots.iter().any(Option::is_none) {
+        count.min(contents.tier.capacity)
+    } else {
+        0
+    };
+    if deposited == 0 {
+        return QuickMoveIn::Nothing;
+    }
+    QuickMoveIn::MoveIn {
+        deposited,
+        remainder: count - deposited,
+    }
+}
+
+/// The kind of a quick-craft drag, from the click's button header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragKind {
+    /// The left drag: the cursor stack is split evenly over the dragged slots.
+    Split,
+    /// The right drag: one item per dragged slot.
+    Single,
+}
+
+/// One step of a quick-craft drag (`ClickType.QUICK_CRAFT`): the button's low
+/// two bits are the stage, the next two the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragStep {
+    /// A drag starts, of this kind.
+    Start(DragKind),
+    /// A slot was dragged over: it joins the collected slots.
+    Add,
+    /// The drag ends: the collected slots are served.
+    End,
+}
+
+/// The step a mode-5 click's `button` carries: stage `button & 3` (0 start,
+/// 1 add, 2 end), kind `(button >> 2) & 3` (0 split, 1 single, 2 clone).
+/// `None` for stage 3 (vanilla's "no stage", which resets a drag) and for the
+/// clone kind, which needs infinite materials and is not carried.
+#[must_use]
+pub fn drag_step(button: i32) -> Option<DragStep> {
+    let kind = match (button >> 2) & 3 {
+        0 => DragKind::Split,
+        1 => DragKind::Single,
+        _ => return None,
+    };
+    match button & 3 {
+        0 => Some(DragStep::Start(kind)),
+        1 => Some(DragStep::Add),
+        2 => Some(DragStep::End),
+        _ => None,
+    }
+}
+
+/// What one finished drag over menu slots deposits: the unit slots served, in
+/// drag order, each with its amount, and their total.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DragPlan {
+    /// The unit slot and how many go into it.
+    pub deposits: Vec<(usize, u32)>,
+    /// How many leave the cursor: the sum of the deposits.
+    pub total: u32,
+}
+
+/// The amount each dragged slot takes from the cursor, in drag order:
+/// vanilla's share per collected slot (an even split for a split drag, one
+/// item for a single drag), each capped by that slot's room and by what the
+/// cursor has left. `rooms` carries one room per collected slot, whatever the
+/// slot is (a unit's cell or one of the player's own menu slots): a slot of
+/// another kind or a full one has room 0 and still counts in the split, as
+/// vanilla keeps it in the drag's size.
+#[must_use]
+pub fn drag_shares(count: u32, rooms: &[u32], kind: DragKind) -> Vec<u32> {
+    let split_over = u32::try_from(rooms.len()).unwrap_or(u32::MAX);
+    if count == 0 || split_over == 0 {
+        return vec![0; rooms.len()];
+    }
+    let share = match kind {
+        DragKind::Split => count / split_over,
+        DragKind::Single => 1,
+    };
+    let mut remaining = count;
+    rooms
+        .iter()
+        .map(|&room| {
+            let amount = share.min(room).min(remaining);
+            remaining -= amount;
+            amount
+        })
+        .collect()
+}
+
+/// The deposits a finished quick-craft drag makes: vanilla's share per
+/// dragged slot (an even split for a split drag, one item for a single drag)
+/// out of the cursor stack, each slot capped by its room and by what the
+/// cursor has left. A slot of another kind, a padding slot past the tier and
+/// a cursor that is not a plain item take nothing; a collected slot past the
+/// tier still counts in the split, as vanilla keeps it in the drag's size.
+#[must_use]
+pub fn drag_plan(
+    contents: &Contents,
+    slots: &[usize],
+    cursor: CursorStack<'_>,
+    kind: DragKind,
+) -> DragPlan {
+    let mut plan = DragPlan::default();
+    if !cursor.plain || cursor.count == 0 || cursor.item.is_empty() || is_unit(cursor.item) {
+        return plan;
+    }
+    let mut collected: Vec<usize> = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        if !collected.contains(&slot) {
+            collected.push(slot);
+        }
+    }
+    let rooms: Vec<u32> = collected
+        .iter()
+        .map(|&slot| contents.drag_room(slot, cursor.item))
+        .collect();
+    for (slot, amount) in collected
+        .into_iter()
+        .zip(drag_shares(cursor.count, &rooms, kind))
+    {
+        if amount == 0 {
+            continue;
+        }
+        plan.total += amount;
+        plan.deposits.push((slot, amount));
+    }
+    plan
+}
+
 impl Contents {
     /// The menu's slots: the unit's first slots in order, with their exact
     /// counts, padded with empties to whole rows. Tier 4 shows 54 of 64.
     #[must_use]
     pub fn menu_view(&self) -> Vec<Option<Entry>> {
+        self.menu_view_page(0)
+    }
+
+    /// One page of the menu's slots: the page's unit slots in order, padded
+    /// with empties to the same whole rows the menu opens with (so a page turn
+    /// keeps the chest screen's shape). Page 2 of tier 4 shows slots 54..64.
+    #[must_use]
+    pub fn menu_view_page(&self, page: usize) -> Vec<Option<Entry>> {
         let rows = usize::from(menu_rows(self.len()));
-        let mut view: Vec<Option<Entry>> = self.slots.iter().take(rows * 9).cloned().collect();
-        view.resize_with(rows * 9, || None);
+        let mut view: Vec<Option<Entry>> = self.slots[menu_page_range(self.len(), page)].to_vec();
+        view.resize(rows * 9, None);
         view
+    }
+
+    /// The unit slot a menu cell shows on `page`, or `None` for the padding
+    /// past the tier (a click there moves nothing). This is the inverse of the
+    /// cell order [`menu_view_page`](Self::menu_view_page) sends.
+    #[must_use]
+    pub fn menu_slot_at(&self, page: usize, index: usize) -> Option<usize> {
+        let range = menu_page_range(self.len(), page);
+        let slot = range.start.checked_add(index)?;
+        (index < range.len() && slot < self.len()).then_some(slot)
     }
 
     /// The menu's title line: the tier's item and its exact totals.
@@ -630,6 +873,23 @@ impl Contents {
             self.filled(),
             self.len(),
             self.total()
+        )
+    }
+
+    /// The title of one page: [`menu_title`](Self::menu_title) plus the page
+    /// when the tier has more than one (a one-page menu keeps the plain title,
+    /// so every earlier assertion and readout is unchanged).
+    #[must_use]
+    pub fn menu_title_page(&self, page: usize) -> String {
+        let pages = menu_pages(self.len());
+        if pages == 1 {
+            return self.menu_title();
+        }
+        format!(
+            "{} (page {}/{})",
+            self.menu_title(),
+            page.min(pages - 1) + 1,
+            pages
         )
     }
 }
@@ -837,13 +1097,33 @@ pub enum Action {
     List,
     /// List the carried unit whose UUID is `uuid` (a carried-minimum
     /// extension of the held readout: upstream's `/psu list` names no
-    /// unit — it lists the world registry — and this port has none).
+    /// unit — it lists the world registry with access metadata this port
+    /// does not track).
     ListByUuid { uuid: String },
     /// Open the held unit's menu (upstream's `/psu open`).
     Open,
     /// Open the carried unit whose UUID is `uuid` (upstream's `/psu open <uuid>`,
-    /// narrowed to the caller's own inventory: this port has no world registry).
+    /// narrowed to the caller's own inventory; `/psu recover` is the
+    /// registry command, below).
     OpenByUuid { uuid: String },
+    /// Re-open the player's open unit menu (or the held unit's) at page
+    /// `page`, one-based: the tier-4 slots past the sixth chest row.
+    Page { page: usize },
+    /// Recover the dropped unit whose UUID is `uuid` (upstream's
+    /// `/psu recover <uuid>`, permission 1 there): the world registry
+    /// knows the unit, the caller does not carry it, and the dropped
+    /// stack itself is given back exactly as it lay.
+    RecoverByUuid { uuid: String },
+    /// List the world registry with each unit's access metadata
+    /// (upstream's `/psu list`, permission 1 there; this port's `/psu list`
+    /// stays the held readout, so the registry listing is its own word).
+    RegistryList,
+    /// List only the units whose first accessing player is `player`
+    /// (upstream's `/psu list firstOpenedBy <player>`, List.java:28-30,81-97).
+    RegistryFirstOpenedBy { player: String },
+    /// List only the units whose last accessing player is `player`
+    /// (upstream's `/psu list lastOpenedBy <player>`, List.java:31-33,99-115).
+    RegistryLastOpenedBy { player: String },
     /// The usage text.
     Help,
     /// Another mod's command, or one this port does not have.
@@ -873,6 +1153,283 @@ pub fn slot_for_carried_uuid(requested: &str, carried: &[(u32, Option<&str>)]) -
         .iter()
         .find(|(_, uuid)| *uuid == Some(requested))
         .map(|(slot, _)| *slot)
+}
+
+/// Where a unit was last known to be, as the world registry records it
+/// (upstream's `StorageManager` map, one entry per minted unit): carried
+/// by a player, or lying dropped at a position. The registry file's form
+/// is one line per unit — `{uuid} carried {player}` or
+/// `{uuid} dropped {dimension} {x} {y} {z}` — kept sorted by UUID.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnitLocation {
+    /// Carried by the player with this UUID (its canonical string).
+    Carried { player: String },
+    /// Lying on the ground in `dimension` at this position.
+    Dropped {
+        dimension: String,
+        x: f64,
+        y: f64,
+        z: f64,
+    },
+}
+
+/// When a unit was first and last accessed, and by whom (upstream's
+/// `PSUData.Metadata`): the first access sets both halves once, every
+/// later access replaces only the last. Recorded in the registry line as
+/// an optional trailing `meta {first_player} {first_tick} {last_player}
+/// {last_tick}` group (ticks are the level's game time, rendered raw in
+/// the listing — the recorded deviation from upstream's date rendering);
+/// a 0.2.15 line without the group carries no metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessMeta {
+    /// The player who first accessed the unit.
+    pub first_player: String,
+    /// The game tick of that first access.
+    pub first_tick: i64,
+    /// The player who last accessed the unit.
+    pub last_player: String,
+    /// The game tick of that last access.
+    pub last_tick: i64,
+}
+
+/// One registry line read back, or `None` when it is not a complete entry
+/// (a hand-edited or torn file must not invent units). The location words
+/// are followed by either nothing (a 0.2.15 line) or the `meta` group.
+fn registry_line_parse(line: &str) -> Option<(String, UnitLocation, Option<AccessMeta>)> {
+    let mut words = line.split_whitespace();
+    let uuid = words.next()?;
+    if !is_uuid(uuid) {
+        return None;
+    }
+    let location = match words.next()? {
+        "carried" => UnitLocation::Carried {
+            player: words.next()?.to_owned(),
+        },
+        "dropped" => UnitLocation::Dropped {
+            dimension: words.next()?.to_owned(),
+            x: words.next()?.parse().ok()?,
+            y: words.next()?.parse().ok()?,
+            z: words.next()?.parse().ok()?,
+        },
+        _ => return None,
+    };
+    let meta = match words.next() {
+        None => None,
+        Some("meta") => Some(AccessMeta {
+            first_player: words.next()?.to_owned(),
+            first_tick: words.next()?.parse().ok()?,
+            last_player: words.next()?.to_owned(),
+            last_tick: words.next()?.parse().ok()?,
+        }),
+        Some(_) => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    Some((uuid.to_owned(), location, meta))
+}
+
+/// Every parseable registry entry as `(uuid, location, access metadata)`,
+/// sorted by UUID. Malformed lines answer nothing.
+#[must_use]
+pub fn registry_entries(text: &str) -> Vec<(String, UnitLocation, Option<AccessMeta>)> {
+    let mut entries: Vec<(String, UnitLocation, Option<AccessMeta>)> =
+        text.lines().filter_map(registry_line_parse).collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
+/// The location the registry text holds for `uuid`, if it knows the unit.
+#[must_use]
+pub fn registry_lookup(text: &str, uuid: &str) -> Option<UnitLocation> {
+    registry_entries(text)
+        .into_iter()
+        .find(|(known, _, _)| known == uuid)
+        .map(|(_, location, _)| location)
+}
+
+/// The registry text for `entries`, one line per unit, sorted by UUID.
+fn registry_format(entries: &[(String, UnitLocation, Option<AccessMeta>)]) -> String {
+    let mut out = String::new();
+    for (known, location, meta) in entries {
+        match location {
+            UnitLocation::Carried { player } => {
+                out.push_str(&format!("{known} carried {player}"));
+            }
+            UnitLocation::Dropped { dimension, x, y, z } => {
+                out.push_str(&format!("{known} dropped {dimension} {x} {y} {z}"));
+            }
+        }
+        if let Some(meta) = meta {
+            out.push_str(&format!(
+                " meta {} {} {} {}",
+                meta.first_player, meta.first_tick, meta.last_player, meta.last_tick
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The registry text with `uuid`'s location recorded: its old line (if
+/// any) is replaced and every other parseable line kept, sorted by UUID;
+/// a malformed line is dropped rather than carried forever. The location
+/// move alone carries the access metadata the line already has.
+#[must_use]
+pub fn registry_with(text: &str, uuid: &str, location: &UnitLocation) -> String {
+    let mut meta = None;
+    let mut entries: Vec<(String, UnitLocation, Option<AccessMeta>)> = Vec::new();
+    for entry in registry_entries(text) {
+        if entry.0 == uuid {
+            meta = entry.2.clone();
+        } else {
+            entries.push(entry);
+        }
+    }
+    entries.push((uuid.to_owned(), location.clone(), meta));
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    registry_format(&entries)
+}
+
+/// The registry text with `uuid`'s location recorded and its access
+/// metadata touched by `player` at `tick` (upstream's
+/// `updateAccessRecords`): a first access sets first and last alike,
+/// every later one replaces only the last.
+#[must_use]
+pub fn registry_touch(
+    text: &str,
+    uuid: &str,
+    location: &UnitLocation,
+    player: &str,
+    tick: i64,
+) -> String {
+    let mut prior = None;
+    let mut entries: Vec<(String, UnitLocation, Option<AccessMeta>)> = Vec::new();
+    for entry in registry_entries(text) {
+        if entry.0 == uuid {
+            prior = entry.2.clone();
+        } else {
+            entries.push(entry);
+        }
+    }
+    let meta = match prior {
+        Some(meta) => AccessMeta {
+            last_player: player.to_owned(),
+            last_tick: tick,
+            ..meta
+        },
+        None => AccessMeta {
+            first_player: player.to_owned(),
+            first_tick: tick,
+            last_player: player.to_owned(),
+            last_tick: tick,
+        },
+    };
+    entries.push((uuid.to_owned(), location.clone(), Some(meta)));
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    registry_format(&entries)
+}
+
+/// Upstream's registry listing answer (`commands/List.java`): `[ ]` for
+/// an empty registry (a file with no parseable entry is empty), else per
+/// unit a 27-`=` separator, the UUID's first 8 chars, and the first/last
+/// accessing player with its time (here the raw game tick — the recorded
+/// deviation from upstream's `yyyy/MM/dd HH:mm:ss` rendering). A legacy
+/// line with no metadata renders empty names at tick 0, as upstream
+/// renders a never-opened unit's zeroed metadata. The clickable
+/// Open/Recover links are not carried (plain text only).
+#[must_use]
+pub fn registry_listing_lines(text: &str) -> Vec<String> {
+    listing_lines_for(&registry_entries(text))
+}
+
+/// Which recorded access a registry filter matches on (upstream's
+/// `firstOpenedBy` / `lastOpenedBy` subcommands, `commands/List.java:28-33`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryAccess {
+    /// The first accessing player (`getFirstAccessedPlayer`).
+    First,
+    /// The last accessing player (`getLastAccessedPlayer`).
+    Last,
+}
+
+/// The filtered registry listing answer: only the blocks whose recorded
+/// first (resp. last) accessing player equals `player`, compared
+/// case-insensitively as upstream's `equalsIgnoreCase` does
+/// (List.java:91,109). No match — an empty registry, a name nobody
+/// recorded, or lines without metadata — answers `[ ]`, upstream's empty
+/// form (List.java:48); upstream sends nothing for a non-matching name on
+/// a non-empty registry, a silence this port replaces with `[ ]` so the
+/// answer is always readable (recorded deviation).
+#[must_use]
+pub fn registry_listing_lines_filtered(
+    text: &str,
+    access: RegistryAccess,
+    player: &str,
+) -> Vec<String> {
+    let entries: Vec<(String, UnitLocation, Option<AccessMeta>)> = registry_entries(text)
+        .into_iter()
+        .filter(|(_, _, meta)| match (access, meta) {
+            (RegistryAccess::First, Some(meta)) => meta.first_player.eq_ignore_ascii_case(player),
+            (RegistryAccess::Last, Some(meta)) => meta.last_player.eq_ignore_ascii_case(player),
+            (_, None) => false,
+        })
+        .collect();
+    listing_lines_for(&entries)
+}
+
+/// The listing lines for `entries`: `[ ]` for none, else one block per
+/// unit (see `registry_listing_lines`).
+fn listing_lines_for(entries: &[(String, UnitLocation, Option<AccessMeta>)]) -> Vec<String> {
+    if entries.is_empty() {
+        return vec!["[ ]".to_owned()];
+    }
+    let mut lines = Vec::new();
+    for (uuid, _, meta) in entries {
+        let (first_player, first_tick, last_player, last_tick) = match meta {
+            Some(meta) => (
+                meta.first_player.as_str(),
+                meta.first_tick,
+                meta.last_player.as_str(),
+                meta.last_tick,
+            ),
+            None => ("", 0, "", 0),
+        };
+        lines.push("===========================".to_owned());
+        lines.push(format!("{}...", &uuid[..8]));
+        lines.push(format!("First: {first_player}"));
+        lines.push(format!("{first_tick}"));
+        lines.push(format!("Last: {last_player}"));
+        lines.push(format!("{last_tick}"));
+    }
+    lines
+}
+
+/// Whether `/psu recover <requested>` may answer: the registry must know
+/// the unit and the caller must not already carry it (this port's contents
+/// ride the stack, so handing back a carried unit would duplicate them;
+/// upstream's shared-handler stack cannot). A malformed or unknown UUID
+/// is refused without state change, as by-UUID open/list already are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoverPlan {
+    /// Give the dropped unit back.
+    Recover,
+    /// Refuse it (`Unknown UUID`).
+    Refuse,
+}
+
+/// The recover decision for one request.
+#[must_use]
+pub fn recover_plan(
+    requested: &str,
+    known: Option<&UnitLocation>,
+    carried_by_caller: bool,
+) -> RecoverPlan {
+    if is_uuid(requested) && known.is_some() && !carried_by_caller {
+        RecoverPlan::Recover
+    } else {
+        RecoverPlan::Refuse
+    }
 }
 
 /// Reads one command line, with or without the leading slash the player types.
@@ -914,6 +1471,35 @@ pub fn parse(line: &str) -> Action {
             None => Action::Open,
             Some(uuid) if words.next().is_none() => Action::OpenByUuid {
                 uuid: uuid.to_owned(),
+            },
+            Some(_) => Action::Unknown,
+        },
+        Some("page") => match (words.next(), words.next()) {
+            (Some(page), None) => match page.parse::<usize>() {
+                Ok(page) if page >= 1 => Action::Page { page },
+                _ => Action::Unknown,
+            },
+            _ => Action::Unknown,
+        },
+        Some("recover") => match words.next() {
+            Some(uuid) if words.next().is_none() => Action::RecoverByUuid {
+                uuid: uuid.to_owned(),
+            },
+            _ => Action::Unknown,
+        },
+        Some("registry") => match words.next() {
+            None => Action::RegistryList,
+            Some("firstOpenedBy") => match (words.next(), words.next()) {
+                (Some(player), None) => Action::RegistryFirstOpenedBy {
+                    player: player.to_owned(),
+                },
+                _ => Action::Unknown,
+            },
+            Some("lastOpenedBy") => match (words.next(), words.next()) {
+                (Some(player), None) => Action::RegistryLastOpenedBy {
+                    player: player.to_owned(),
+                },
+                _ => Action::Unknown,
             },
             Some(_) => Action::Unknown,
         },
@@ -1664,6 +2250,135 @@ mod tests {
         assert_eq!(view[15], Some(Entry::new("minecraft:emerald", 7)));
     }
 
+    // Paging: one chest view is six rows (54 slots), so tier 4's 64 slots need
+    // two pages. Page 1 shows slots 0..54, page 2 slots 54..64 (10 of them,
+    // padded to whole rows). A page index past the last clamps to the last, so
+    // a stale page after emptying never panics.
+
+    #[test]
+    fn a_tier_pages_its_menu_by_the_six_chest_rows() {
+        assert_eq!(MENU_PAGE_SLOTS, 54, "six chest rows of nine");
+        assert_eq!(menu_pages(TIER1.slots), 1, "tier 1 fits one page");
+        assert_eq!(menu_pages(TIER2.slots), 1);
+        assert_eq!(menu_pages(TIER3.slots), 1);
+        assert_eq!(
+            menu_pages(TIER4.slots),
+            2,
+            "tier 4's 64 slots need two pages"
+        );
+        assert_eq!(menu_pages(0), 1, "an empty menu is still one page");
+        assert_eq!(
+            menu_page_range(TIER4.slots, 0),
+            0..54,
+            "page 1 is the first six rows"
+        );
+        assert_eq!(
+            menu_page_range(TIER4.slots, 1),
+            54..64,
+            "page 2 is the remaining ten slots"
+        );
+        assert_eq!(
+            menu_page_range(TIER4.slots, 9),
+            54..64,
+            "a page past the last clamps to the last page"
+        );
+        assert_eq!(menu_page_range(TIER1.slots, 0), 0..8);
+    }
+
+    #[test]
+    fn the_page_view_shows_that_pages_slots_and_pads_whole_rows() {
+        let unit = contents(
+            TIER4,
+            &[(0, "minecraft:diamond", 5), (54, "minecraft:emerald", 7)],
+        );
+        let first = unit.menu_view_page(0);
+        assert_eq!(first.len(), 54, "page 1 is six rows");
+        assert_eq!(first[0], Some(Entry::new("minecraft:diamond", 5)));
+        assert!(
+            !first.contains(&Some(Entry::new("minecraft:emerald", 7))),
+            "slot 54 is not on page 1"
+        );
+        let second = unit.menu_view_page(1);
+        assert_eq!(second.len(), 54, "page 2 is padded to the same six rows");
+        assert_eq!(
+            second[0],
+            Some(Entry::new("minecraft:emerald", 7)),
+            "page 2 starts at unit slot 54"
+        );
+        assert!(second[1..].iter().all(Option::is_none));
+
+        let tier1 = contents(TIER1, &[(0, "minecraft:diamond", 255)]);
+        assert_eq!(
+            tier1.menu_view_page(0),
+            tier1.menu_view(),
+            "a one-page tier's view is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_menu_index_maps_to_its_unit_slot_on_the_page() {
+        let unit = Contents::new(TIER4);
+        assert_eq!(unit.menu_slot_at(0, 0), Some(0));
+        assert_eq!(unit.menu_slot_at(0, 53), Some(53), "page 1's last slot");
+        assert_eq!(unit.menu_slot_at(1, 0), Some(54), "page 2 starts at 54");
+        assert_eq!(unit.menu_slot_at(1, 9), Some(63), "page 2's last unit slot");
+        assert_eq!(
+            unit.menu_slot_at(1, 10),
+            None,
+            "page 2's padding is not a unit slot"
+        );
+        assert_eq!(
+            unit.menu_slot_at(1, 53),
+            None,
+            "a click past the tier is padding, not slot 107"
+        );
+        let tier1 = Contents::new(TIER1);
+        assert_eq!(tier1.menu_slot_at(0, 7), Some(7));
+        assert_eq!(
+            tier1.menu_slot_at(0, 8),
+            None,
+            "tier 1's ninth cell is padding"
+        );
+    }
+
+    #[test]
+    fn only_a_multi_page_menu_names_the_page_in_its_title() {
+        let tier1 = contents(TIER1, &[(0, "minecraft:diamond", 5)]);
+        assert_eq!(
+            tier1.menu_title_page(0),
+            tier1.menu_title(),
+            "a one-page menu keeps its plain title"
+        );
+        let tier4 = contents(TIER4, &[(0, "minecraft:diamond", 5)]);
+        assert_eq!(
+            tier4.menu_title_page(0),
+            format!("{} (page 1/2)", tier4.menu_title())
+        );
+        assert_eq!(
+            tier4.menu_title_page(1),
+            format!("{} (page 2/2)", tier4.menu_title())
+        );
+        assert_eq!(
+            tier4.menu_title_page(7),
+            format!("{} (page 2/2)", tier4.menu_title()),
+            "a page past the last reads as the last page"
+        );
+    }
+
+    #[test]
+    fn the_page_command_reads_a_one_based_page() {
+        assert_eq!(parse("psu page 2"), Action::Page { page: 2 });
+        assert_eq!(parse("/psu page 1"), Action::Page { page: 1 });
+        assert_eq!(parse("psu page"), Action::Unknown, "a page needs a number");
+        assert_eq!(parse("psu page 0"), Action::Unknown, "pages start at 1");
+        assert_eq!(
+            parse("psu page two"),
+            Action::Unknown,
+            "a page that is not a number is refused"
+        );
+        assert_eq!(parse("psu page 2 extra"), Action::Unknown);
+    }
+
     #[test]
     fn a_menu_click_with_an_empty_cursor_withdraws_one_stack_at_most() {
         let unit = contents(TIER1, &[(0, "minecraft:diamond", 255)]);
@@ -1841,6 +2556,87 @@ mod tests {
     }
 
     #[test]
+    fn quick_move_in_tops_up_the_matching_slot_and_the_remainder_stays() {
+        // The corrected shape: B's cobblestone slot has 5 room (250/255);
+        // a shift-clicked 64-stack deposits exactly 5 and the remaining 59
+        // stay in the player slot. Upstream's allowVoid would destroy the 59.
+        let unit = contents(TIER1, &[(0, "minecraft:cobblestone", 250)]);
+        assert_eq!(
+            quick_move_in_plan(&unit, "minecraft:cobblestone", 64, true),
+            QuickMoveIn::MoveIn {
+                deposited: 5,
+                remainder: 59
+            }
+        );
+        // A stack that fits whole moves whole.
+        assert_eq!(
+            quick_move_in_plan(&unit, "minecraft:cobblestone", 5, true),
+            QuickMoveIn::MoveIn {
+                deposited: 5,
+                remainder: 0
+            }
+        );
+    }
+
+    #[test]
+    fn quick_move_in_takes_the_first_empty_slot_for_a_new_kind() {
+        let unit = contents(TIER1, &[(1, "minecraft:dirt", 5)]);
+        assert_eq!(
+            quick_move_in_plan(&unit, "minecraft:cobblestone", 7, true),
+            QuickMoveIn::MoveIn {
+                deposited: 7,
+                remainder: 0
+            }
+        );
+    }
+
+    #[test]
+    fn quick_move_in_moves_nothing_when_full_or_invalid() {
+        // Matching slot at capacity: nothing fits, the stack stays whole.
+        let full_match = contents(TIER1, &[(0, "minecraft:cobblestone", 255)]);
+        assert_eq!(
+            quick_move_in_plan(&full_match, "minecraft:cobblestone", 64, true),
+            QuickMoveIn::Nothing
+        );
+        // No matching slot and no empty slot (all 8 kinds held).
+        let full_unit = contents(
+            TIER1,
+            &[
+                (0, "minecraft:cobblestone", 1),
+                (1, "minecraft:dirt", 1),
+                (2, "minecraft:diamond", 1),
+                (3, "minecraft:emerald", 1),
+                (4, "minecraft:gold_ingot", 1),
+                (5, "minecraft:iron_ingot", 1),
+                (6, "minecraft:sand", 1),
+                (7, "minecraft:gravel", 1),
+            ],
+        );
+        assert_eq!(
+            quick_move_in_plan(&full_unit, "minecraft:stone", 64, true),
+            QuickMoveIn::Nothing
+        );
+        // Invalid clicks: a unit, a non-plain stack, an empty count/item.
+        let unit = contents(TIER1, &[(0, "minecraft:cobblestone", 250)]);
+        assert_eq!(
+            quick_move_in_plan(&unit, "pocketstorage:psu_1", 1, true),
+            QuickMoveIn::Nothing
+        );
+        assert_eq!(
+            quick_move_in_plan(&unit, "minecraft:cobblestone", 64, false),
+            QuickMoveIn::Nothing
+        );
+        assert_eq!(
+            quick_move_in_plan(&unit, "minecraft:cobblestone", 0, true),
+            QuickMoveIn::Nothing
+        );
+        assert_eq!(
+            quick_move_in_plan(&unit, "", 64, true),
+            QuickMoveIn::Nothing
+        );
+    }
+
+    #[test]
     fn title_refresh_keeps_the_title_when_the_carried_stack_cannot_ride_along() {
         // A carried stack above its item's max can never land on the fresh
         // cursor a re-open starts with, and an empty "stack" is no stack:
@@ -1968,5 +2764,483 @@ mod tests {
         assert!(file.contains("\"#c:ingots/iron\""));
         assert!(file.contains("minecraft:crafting_shaped"));
         assert!(file.contains("\"ABA\"") && file.contains("\"CDC\""));
+    }
+
+    #[test]
+    fn a_registry_line_round_trips_carried_and_dropped_locations() {
+        // The world registry (`horizon-mod-data/pocketstorage/units.txt`,
+        // upstream's `StorageManager` map) records where each minted unit
+        // was last known: carried by whom, or dropped where. A line must
+        // read back exactly, and an unknown or malformed line answers
+        // nothing.
+        let carried = UnitLocation::Carried {
+            player: "9f3ac217-44b0-4c1d-8e2a-0123456789ab".to_owned(),
+        };
+        let dropped = UnitLocation::Dropped {
+            dimension: "minecraft:the_end".to_owned(),
+            x: 202.5,
+            y: 101.0,
+            z: -3.25,
+        };
+        let text = registry_with("", "11111111-2222-4333-8444-555555555555", &carried);
+        let text = registry_with(&text, "9f3ac217-44b0-4c1d-8e2a-0123456789ab", &dropped);
+        assert_eq!(
+            registry_lookup(&text, "11111111-2222-4333-8444-555555555555"),
+            Some(carried.clone())
+        );
+        assert_eq!(
+            registry_lookup(&text, "9f3ac217-44b0-4c1d-8e2a-0123456789ab"),
+            Some(dropped.clone())
+        );
+        assert_eq!(registry_lookup(&text, "not-a-uuid"), None);
+        assert_eq!(
+            registry_lookup("garbage line\n", "11111111-2222-4333-8444-555555555555"),
+            None
+        );
+        assert_eq!(
+            registry_lookup("", "11111111-2222-4333-8444-555555555555"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_registry_upsert_replaces_only_the_named_unit() {
+        // Recording a unit's new location rewrites its line and leaves
+        // every other unit's line (and order) intact; a line that does
+        // not parse is dropped rather than carried forever.
+        let a = "11111111-2222-4333-8444-555555555555";
+        let b = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        let first = UnitLocation::Carried {
+            player: "aaaaaaaa-1111-4111-8111-111111111111".to_owned(),
+        };
+        let second = UnitLocation::Carried {
+            player: "bbbbbbbb-2222-4222-8222-222222222222".to_owned(),
+        };
+        let text = registry_with("", a, &first);
+        let text = registry_with(&text, b, &second);
+        let dropped = UnitLocation::Dropped {
+            dimension: "minecraft:overworld".to_owned(),
+            x: 1.0,
+            y: 64.0,
+            z: 2.0,
+        };
+        let text = registry_with(&format!("{text}garbage\n"), a, &dropped);
+        assert_eq!(registry_lookup(&text, a), Some(dropped.clone()));
+        assert_eq!(registry_lookup(&text, b), Some(second.clone()));
+        assert!(
+            !text.contains("garbage"),
+            "the malformed line is dropped: {text}"
+        );
+        // Lines come out sorted by uuid, one per unit.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per registered unit: {text}");
+        assert!(
+            lines[0].starts_with(a) && lines[1].starts_with(b),
+            "sorted by uuid: {text}"
+        );
+    }
+
+    #[test]
+    fn a_recover_reads_a_uuid_and_only_answers_a_known_uncarried_unit() {
+        // `/psu recover <uuid>` (upstream's `Recover`, permission 1): the
+        // command reads its uuid, and the plan recovers only a unit the
+        // registry knows that the caller does not already carry — an
+        // unknown or malformed uuid, or a carried unit, is refused without
+        // state change.
+        let uuid = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        assert_eq!(
+            parse(&format!("psu recover {uuid}")),
+            Action::RecoverByUuid {
+                uuid: uuid.to_owned()
+            }
+        );
+        assert_eq!(parse(&format!("psu recover {uuid} extra")), Action::Unknown);
+        let known = UnitLocation::Dropped {
+            dimension: "minecraft:the_end".to_owned(),
+            x: 200.5,
+            y: 101.0,
+            z: 0.5,
+        };
+        assert_eq!(
+            recover_plan(uuid, Some(&known), false),
+            RecoverPlan::Recover
+        );
+        assert_eq!(recover_plan(uuid, None, false), RecoverPlan::Refuse);
+        assert_eq!(recover_plan(uuid, Some(&known), true), RecoverPlan::Refuse);
+        assert_eq!(
+            recover_plan("garbage", Some(&known), false),
+            RecoverPlan::Refuse
+        );
+    }
+
+    #[test]
+    fn a_registry_touch_sets_first_once_and_last_always() {
+        // Upstream's `updateAccessRecords`: the first access sets
+        // first+last, every later access replaces only last (and the
+        // recorded location follows the touch). The location lookup —
+        // recover's read — answers the same after a touch as before.
+        let uuid = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        let carried = UnitLocation::Carried {
+            player: "aaaaaaaa-1111-4111-8111-111111111111".to_owned(),
+        };
+        let text = registry_touch("", uuid, &carried, "PlayerOne", 100);
+        assert_eq!(registry_lookup(&text, uuid), Some(carried.clone()));
+        assert_eq!(
+            registry_entries(&text),
+            vec![(
+                uuid.to_owned(),
+                carried.clone(),
+                Some(AccessMeta {
+                    first_player: "PlayerOne".to_owned(),
+                    first_tick: 100,
+                    last_player: "PlayerOne".to_owned(),
+                    last_tick: 100,
+                })
+            )]
+        );
+        let dropped = UnitLocation::Dropped {
+            dimension: "minecraft:the_end".to_owned(),
+            x: 200.5,
+            y: 102.0,
+            z: 4.5,
+        };
+        let text = registry_touch(&text, uuid, &dropped, "PlayerTwo", 250);
+        assert_eq!(registry_lookup(&text, uuid), Some(dropped.clone()));
+        assert_eq!(
+            registry_entries(&text)[0].2,
+            Some(AccessMeta {
+                first_player: "PlayerOne".to_owned(),
+                first_tick: 100,
+                last_player: "PlayerTwo".to_owned(),
+                last_tick: 250,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_registry_lines_still_parse_and_keep_their_meta() {
+        // Back-compat: a 0.2.15 line (no meta group) still parses for
+        // recover and lists with no access metadata, and a
+        // location-only upsert (`registry_with`) preserves the meta a
+        // line already carries instead of dropping it.
+        let uuid = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        let legacy = format!("{uuid} dropped minecraft:the_end 200.5 102.31999999284744 4.5\n");
+        assert_eq!(
+            registry_lookup(&legacy, uuid),
+            Some(UnitLocation::Dropped {
+                dimension: "minecraft:the_end".to_owned(),
+                x: 200.5,
+                y: 102.31999999284744,
+                z: 4.5,
+            })
+        );
+        assert_eq!(registry_entries(&legacy)[0].2, None);
+        let carried = UnitLocation::Carried {
+            player: "aaaaaaaa-1111-4111-8111-111111111111".to_owned(),
+        };
+        let text = registry_touch(&legacy, uuid, &carried, "PlayerOne", 100);
+        let moved = registry_with(
+            &text,
+            uuid,
+            &UnitLocation::Dropped {
+                dimension: "minecraft:the_end".to_owned(),
+                x: 1.0,
+                y: 64.0,
+                z: 2.0,
+            },
+        );
+        assert_eq!(
+            registry_entries(&moved)[0].2,
+            Some(AccessMeta {
+                first_player: "PlayerOne".to_owned(),
+                first_tick: 100,
+                last_player: "PlayerOne".to_owned(),
+                last_tick: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn the_registry_listing_answers_empty_then_names_each_access() {
+        // Upstream's list answer: "[ ]" for an empty registry, else per
+        // unit a separator, the UUID's first 8 chars, and the
+        // First/Last accessing player with its time (here the level's
+        // game tick, rendered raw — the recorded deviation).
+        assert_eq!(registry_listing_lines(""), vec!["[ ]".to_owned()]);
+        assert_eq!(registry_listing_lines("garbage\n"), vec!["[ ]".to_owned()]);
+        let uuid = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        let carried = UnitLocation::Carried {
+            player: "aaaaaaaa-1111-4111-8111-111111111111".to_owned(),
+        };
+        let text = registry_touch("", uuid, &carried, "PlayerOne", 100);
+        let text = registry_touch(&text, uuid, &carried, "PlayerTwo", 250);
+        assert_eq!(
+            registry_listing_lines(&text),
+            vec![
+                "===========================".to_owned(),
+                "9f3ac217...".to_owned(),
+                "First: PlayerOne".to_owned(),
+                "100".to_owned(),
+                "Last: PlayerTwo".to_owned(),
+                "250".to_owned(),
+            ]
+        );
+        // A legacy line with no metadata lists empty names at tick 0,
+        // as upstream renders a never-opened unit's zeroed metadata.
+        let legacy = format!("{uuid} carried aaaaaaaa-1111-4111-8111-111111111111\n");
+        let lines = registry_listing_lines(&legacy);
+        assert_eq!(lines[2], "First: ");
+        assert_eq!(lines[3], "0");
+        assert_eq!(lines[4], "Last: ");
+        assert_eq!(lines[5], "0");
+    }
+
+    #[test]
+    fn a_registry_command_reads_the_registry_word() {
+        // `/psu list` stays the held readout (the recorded slice-1
+        // deviation); the registry listing is its own subcommand.
+        assert_eq!(parse("psu registry"), Action::RegistryList);
+        assert_eq!(parse("psu registry extra"), Action::Unknown);
+    }
+
+    #[test]
+    fn the_registry_filters_answer_only_the_matching_players_blocks() {
+        // Upstream's firstOpenedBy/lastOpenedBy (commands/List.java:81-115):
+        // a unit's block is sent only when the recorded first (resp. last)
+        // accessing player equals the queried name, case-insensitively.
+        let a = "11111111-2222-4333-8444-555555555555";
+        let b = "9f3ac217-44b0-4c1d-8e2a-0123456789ab";
+        let carried = UnitLocation::Carried {
+            player: "aaaaaaaa-1111-4111-8111-111111111111".to_owned(),
+        };
+        let mut text = registry_touch("", a, &carried, "PlayerOne", 100);
+        text = registry_touch(&text, a, &carried, "PlayerTwo", 250);
+        text = registry_touch(&text, b, &carried, "PlayerTwo", 300);
+        // firstOpenedBy PlayerOne: only a's block, both access lines kept.
+        assert_eq!(
+            registry_listing_lines_filtered(&text, RegistryAccess::First, "PLAYERONE"),
+            vec![
+                "===========================".to_owned(),
+                "11111111...".to_owned(),
+                "First: PlayerOne".to_owned(),
+                "100".to_owned(),
+                "Last: PlayerTwo".to_owned(),
+                "250".to_owned(),
+            ],
+            "firstOpenedBy matches the first player only, case-insensitively"
+        );
+        // lastOpenedBy PlayerTwo: both blocks (a last touched by PlayerTwo,
+        // b first-and-last PlayerTwo), sorted by UUID.
+        let last_two = registry_listing_lines_filtered(&text, RegistryAccess::Last, "PlayerTwo");
+        assert_eq!(
+            last_two.len(),
+            12,
+            "lastOpenedBy PlayerTwo answers both blocks"
+        );
+        assert_eq!(last_two[1], "11111111...".to_owned());
+        assert_eq!(last_two[7], "9f3ac217...".to_owned());
+        // lastOpenedBy PlayerOne matches nothing: a's last is PlayerTwo.
+        assert_eq!(
+            registry_listing_lines_filtered(&text, RegistryAccess::Last, "PlayerOne"),
+            vec!["[ ]".to_owned()],
+            "a name no unit's last access names answers the empty form"
+        );
+        // A legacy line with no metadata never matches any name.
+        let legacy = format!("{b} carried aaaaaaaa-1111-4111-8111-111111111111\n");
+        assert_eq!(
+            registry_listing_lines_filtered(&legacy, RegistryAccess::First, "PlayerOne"),
+            vec!["[ ]".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_registry_filter_command_reads_its_player_name() {
+        assert_eq!(
+            parse("psu registry firstOpenedBy PlayerOne"),
+            Action::RegistryFirstOpenedBy {
+                player: "PlayerOne".to_owned()
+            }
+        );
+        assert_eq!(
+            parse("psu registry lastOpenedBy PlayerTwo"),
+            Action::RegistryLastOpenedBy {
+                player: "PlayerTwo".to_owned()
+            }
+        );
+        assert_eq!(parse("psu registry firstOpenedBy"), Action::Unknown);
+        assert_eq!(
+            parse("psu registry firstOpenedBy PlayerOne extra"),
+            Action::Unknown
+        );
+        assert_eq!(parse("psu registry bogusFilter PlayerOne"), Action::Unknown);
+    }
+
+    #[test]
+    fn a_drag_step_reads_its_stage_and_kind() {
+        // The ClickType QUICK_CRAFT header: button & 3 is the stage (0 start,
+        // 1 add, 2 end), button >> 2 the kind (0 split, 1 single, 2 clone).
+        assert_eq!(drag_step(0), Some(DragStep::Start(DragKind::Split)));
+        assert_eq!(drag_step(1), Some(DragStep::Add));
+        assert_eq!(drag_step(2), Some(DragStep::End));
+        assert_eq!(drag_step(4), Some(DragStep::Start(DragKind::Single)));
+        assert_eq!(drag_step(5), Some(DragStep::Add));
+        assert_eq!(drag_step(6), Some(DragStep::End));
+        assert_eq!(
+            drag_step(8),
+            None,
+            "a clone drag needs infinite materials and is not carried"
+        );
+        assert_eq!(drag_step(3), None, "stage 3 is no stage: the drag resets");
+    }
+
+    #[test]
+    fn a_split_drag_divides_the_cursor_over_the_dragged_slots() {
+        let unit = contents(TIER1, &[(0, "minecraft:cobblestone", 250)]);
+        let cursor = CursorStack {
+            item: "minecraft:cobblestone",
+            count: 64,
+            plain: true,
+        };
+        let plan = drag_plan(&unit, &[0, 4], cursor, DragKind::Split);
+        assert_eq!(
+            plan.deposits,
+            vec![(0, 5), (4, 32)],
+            "the matching slot takes its room first, the empty one the even share"
+        );
+        assert_eq!(plan.total, 37);
+    }
+
+    #[test]
+    fn a_single_drag_puts_one_item_in_each_slot() {
+        let unit = contents(TIER1, &[]);
+        let cursor = CursorStack {
+            item: "minecraft:diamond",
+            count: 10,
+            plain: true,
+        };
+        assert_eq!(
+            drag_plan(&unit, &[2, 5], cursor, DragKind::Single).deposits,
+            vec![(2, 1), (5, 1)]
+        );
+    }
+
+    #[test]
+    fn a_drag_spends_nothing_on_a_slot_of_another_kind_or_a_cursor_it_cannot_store() {
+        let unit = contents(TIER1, &[(1, "minecraft:dirt", 7)]);
+        let cursor = CursorStack {
+            item: "minecraft:cobblestone",
+            count: 64,
+            plain: true,
+        };
+        let plan = drag_plan(&unit, &[1, 4], cursor, DragKind::Split);
+        assert_eq!(
+            plan.deposits,
+            vec![(4, 32)],
+            "the dirt slot takes no cobblestone, and it still splits the drag"
+        );
+        let fancy = CursorStack {
+            item: "minecraft:cobblestone",
+            count: 64,
+            plain: false,
+        };
+        assert_eq!(drag_plan(&unit, &[4], fancy, DragKind::Split).total, 0);
+        let nested = CursorStack {
+            item: "pocketstorage:psu_1",
+            count: 1,
+            plain: true,
+        };
+        assert_eq!(drag_plan(&unit, &[4], nested, DragKind::Split).total, 0);
+    }
+
+    #[test]
+    fn a_drag_into_a_full_slot_takes_nothing_and_keeps_the_rest_for_the_others() {
+        let unit = contents(TIER1, &[(0, "minecraft:cobblestone", 255)]);
+        let cursor = CursorStack {
+            item: "minecraft:cobblestone",
+            count: 64,
+            plain: true,
+        };
+        let plan = drag_plan(&unit, &[0, 4], cursor, DragKind::Split);
+        assert_eq!(
+            plan.deposits,
+            vec![(4, 32)],
+            "a full slot contributes its share to nobody"
+        );
+        assert_eq!(plan.total, 32);
+    }
+
+    #[test]
+    fn the_drag_share_is_vanillas_split_capped_by_each_slots_room() {
+        // Vanilla's quick_craft_count: an even split (floor) for a left drag,
+        // one item for a right drag, each slot capped by its room and by what
+        // the cursor has left. The in-game case is one unit cell with 5 room
+        // and one empty player slot: 64 over two slots is 32 each, the unit
+        // takes its 5, the player slot its 32, and 27 stay on the cursor.
+        assert_eq!(drag_shares(64, &[5, 64], DragKind::Split), vec![5, 32]);
+        assert_eq!(
+            drag_shares(64, &[64, 5], DragKind::Split),
+            vec![32, 5],
+            "the split is the same whichever slot comes first"
+        );
+        assert_eq!(
+            drag_shares(64, &[0, 255], DragKind::Split),
+            vec![0, 32],
+            "a full slot takes nothing and keeps its share out of nobody else's"
+        );
+        assert_eq!(drag_shares(64, &[5, 64], DragKind::Single), vec![1, 1]);
+        assert_eq!(
+            drag_shares(10, &[64, 64, 64], DragKind::Split),
+            vec![3, 3, 3],
+            "the floor leaves the remainder on the cursor"
+        );
+        assert_eq!(drag_shares(2, &[64, 64], DragKind::Split), vec![1, 1]);
+        assert_eq!(
+            drag_shares(1, &[64, 64], DragKind::Split),
+            vec![0, 0],
+            "one item over two slots is no share at all"
+        );
+        assert_eq!(drag_shares(5, &[4, 0], DragKind::Split), vec![2, 0]);
+        assert_eq!(drag_shares(0, &[64], DragKind::Split), vec![0]);
+        assert_eq!(drag_shares(64, &[], DragKind::Split), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_drag_room_is_the_matching_room_an_empty_capacity_or_nothing() {
+        // What a unit cell offers a drag: its own entry's room, a whole
+        // capacity for an empty slot, nothing for another kind or past the tier.
+        let unit = contents(
+            TIER1,
+            &[(0, "minecraft:cobblestone", 250), (1, "minecraft:dirt", 7)],
+        );
+        assert_eq!(unit.drag_room(0, "minecraft:cobblestone"), 5);
+        assert_eq!(unit.drag_room(2, "minecraft:cobblestone"), 255);
+        assert_eq!(unit.drag_room(1, "minecraft:cobblestone"), 0);
+        assert_eq!(unit.drag_room(8, "minecraft:cobblestone"), 0);
+    }
+
+    #[test]
+    fn a_drag_deposit_lands_in_its_own_slot_and_never_past_the_capacity() {
+        let mut unit = contents(TIER1, &[(0, "minecraft:cobblestone", 250)]);
+        assert_eq!(
+            unit.deposit_at(0, "minecraft:cobblestone", 10),
+            5,
+            "the tier's capacity caps it"
+        );
+        assert_eq!(
+            unit.deposit_at(3, "minecraft:diamond", 4),
+            4,
+            "an empty slot takes a new kind"
+        );
+        assert_eq!(
+            unit.deposit_at(0, "minecraft:diamond", 1),
+            0,
+            "a filled slot keeps its kind"
+        );
+        assert_eq!(
+            unit.deposit_at(99, "minecraft:diamond", 1),
+            0,
+            "past the tier is no slot"
+        );
+        assert_eq!(unit.get(3).map(|entry| entry.count), Some(4));
     }
 }

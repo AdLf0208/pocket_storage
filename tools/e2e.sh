@@ -88,6 +88,49 @@
 #     drops exactly that stack into the inventory, the still-open title
 #     follows, A byte-identical; an empty-slot shift-click moves nothing and
 #     a second kind (dirt) shift-clicks out exactly the same way.
+#  S  quick-move in (shift-click): B filled to 250/255 cobblestone, then a
+#     64-stack shift-clicked from a player slot deposits exactly 5 and
+#     leaves 59 in that slot (never voided), title follows, A identical;
+#     against the full slot the same shift-click moves nothing.
+#  T  quick-move in to the first empty slot: a fresh dirt-only unit, then a
+#     64-cobblestone stack shift-clicked from a player slot lands whole in
+#     its first (empty) slot, the clicked slot empties, title follows.
+#
+#  U  the world unit registry + `/psu recover <uuid>`: a fresh unit records
+#     its uuid -> dropped location in the save's registry file on drop
+#     (parsed from the file itself), and `/psu recover <uuid>` gives the
+#     dropped stack back byte-identical with the ground entity gone; a
+#     carried unit and an unknown uuid are refused parsed ("Unknown
+#     UUID"), with no duplication and no state change.
+#
+#  W  tier-4 menu paging: a tier-4 unit filled with 55 real `/psu put` kinds
+#     pages its six-row menu: page 1 shows slots 0..53, `/psu page 2` re-opens
+#     it in place on page 2 (title suffix, slots 54..63), a click on page 2's
+#     first cell withdraws slot 54's stack while slot 0 is untouched, a
+#     padding cell moves nothing, the page survives the click's refresh
+#     (turning back to page 1 shows it), and `/psu page 3` is refused parsed.
+#
+#  X  drag clicks (mode 5): with a 64-cobblestone cursor over the unit's menu,
+#     `ctl drag-at` across a matching cell at 250/255 and an empty cell
+#     deposits vanilla's even share into each (the matching one only its 5
+#     room), the parsed component reads 255 there and a new 32-entry in the
+#     empty slot, the cursor drops by exactly the deposited total (27 left),
+#     untouched cells keep their counts, the still-open title follows, and a
+#     single-point drag round trip proves the computed cell points first.
+#
+#  X2 drag clicks crossing the player's own menu cells: the same 64-cobblestone
+#     cursor dragged over one unit cell at 250/255 and one empty player
+#     inventory cell: the unit takes its 5 room, the player cell its 32 even
+#     share through its real menu slot, the cursor drops by both (64 -> 27),
+#     the unit's parsed component reads 255 and the player cell parsed 32.
+#
+#  X3 right drags (DragKind::Single): the same 64-cobblestone cursor dragged
+#     with the right button over a matching cell at 250/255 and an empty
+#     cell: one item lands in each (250 -> 251, the empty cell 1), the cursor
+#     drops by exactly those 2 (64 -> 62), untouched cells keep their counts
+#     and the still-open title follows; then a right drag over one unit cell
+#     and one empty player cell serves both the same way (unit +1, player
+#     cell +1 through its real menu slot, cursor 62 -> 60).
 #
 # SELFTEST=1 flips F's "the chest is empty" assertion (it must FAIL), proving the
 # scenario can fail. NEGATIVE=1 flips J's contents assertion (it must FAIL too),
@@ -100,6 +143,18 @@
 # BYUUIDCLICKS_SELFTEST=1 flips P's post-click second-unit total (FAIL too).
 # TITLEREFRESH_SELFTEST=1 flips Q's still-open post-click title total (FAIL too).
 # QUICKMOVE_SELFTEST=1 flips R's still-open post-quick-move title total (FAIL too).
+# QUICKMOVEIN_SELFTEST=1 flips S's still-open post-quick-move-in title total (FAIL too).
+# QUICKMOVEINEMPTY_SELFTEST=1 flips T's still-open first-empty title total (FAIL too).
+# RECOVER_SELFTEST=1 flips U's recovered-unit total (FAIL too).
+# REGMETA_SELFTEST=1 flips V's expected first-access player name (FAIL too).
+# REGFILTER_SELFTEST=1 flips V2's expected filter-match player name (FAIL too).
+# PAGE_SELFTEST=1 flips W's post-click slot-54 count (FAIL too), so the paging
+# family has its own counterfactual beside SELFTEST=1 (F). DRAG_SELFTEST=1 (or
+# SELFTEST=drag) flips X's post-drag empty-slot count (FAIL too), so the drag
+# family has its own counterfactual. DRAGPLAYER_SELFTEST=1 (or
+# SELFTEST=dragplayer) flips X2's player-cell count (FAIL too).
+# DRAGSINGLE_SELFTEST=1 (or SELFTEST=dragsingle) flips X3's deposited total
+# (FAIL too), so the right drag has its own counterfactual.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${PS_DEBUG:-}" ] || set -x
@@ -114,10 +169,24 @@ BYUUID_SELFTEST=${BYUUID_SELFTEST:-0}
 BYUUIDCLICKS_SELFTEST=${BYUUIDCLICKS_SELFTEST:-0}
 TITLEREFRESH_SELFTEST=${TITLEREFRESH_SELFTEST:-0}
 QUICKMOVE_SELFTEST=${QUICKMOVE_SELFTEST:-0}
+QUICKMOVEIN_SELFTEST=${QUICKMOVEIN_SELFTEST:-0}
+QUICKMOVEINEMPTY_SELFTEST=${QUICKMOVEINEMPTY_SELFTEST:-0}
+RECOVER_SELFTEST=${RECOVER_SELFTEST:-0}
+REGMETA_SELFTEST=${REGMETA_SELFTEST:-0}
+REGFILTER_SELFTEST=${REGFILTER_SELFTEST:-0}
+PAGE_SELFTEST=${PAGE_SELFTEST:-0}
+DRAG_SELFTEST=${DRAG_SELFTEST:-0}
+DRAGPLAYER_SELFTEST=${DRAGPLAYER_SELFTEST:-0}
+DRAGSINGLE_SELFTEST=${DRAGSINGLE_SELFTEST:-0}
+# The hosted inverted leg passes SELFTEST=<family>: `drag`, `dragplayer` and
+# `dragsingle` are this port's.
+if [ "$SELFTEST" = drag ]; then DRAG_SELFTEST=1; fi
+if [ "$SELFTEST" = dragplayer ]; then DRAGPLAYER_SELFTEST=1; fi
+if [ "$SELFTEST" = dragsingle ]; then DRAGSINGLE_SELFTEST=1; fi
 KEEP=${KEEP:-0}
 
 CLONE=${CLONE:-$(cd "$(dirname "$0")/../../.." && pwd)}
-PORT=$CLONE/ports/pocketstorage
+PORT=${PORT:-$(cd "$(dirname "$0")/.." && pwd)}
 PIN_BIN=$CLONE/ports/_shared/bin/horizon-7ec3f5b
 CTL=${CTL:-}
 GAME=${GAME:-}
@@ -223,6 +292,20 @@ read_unit() {
     eval "$(ctl inventory | python3 "$PORT/tools/unit_state.py")"
 }
 
+# The count in unit slot N of the last read_unit (0 when the slot is absent:
+# the component lists only filled slots, so a withdrawn slot has no entry).
+unit_slot_count() {
+    local want=$1 i var
+    for i in $(seq 0 $((KINDS - 1))); do
+        var="S${i}_SLOT"
+        [ "${!var}" = "$want" ] || continue
+        var="S${i}_COUNT"
+        printf '%s' "${!var}"
+        return 0
+    done
+    printf '0'
+}
+
 # The last lines a mod command answered, for the transcript.
 replies() { ctl messages 16 | jq -r '.chat[]' | tail -4 | sed 's/^/  | /' >&2; }
 
@@ -320,6 +403,16 @@ fi
 launch
 arena
 
+echo "== V0: an empty world registry answers [ ] =="
+# No unit has been minted in this fresh world yet, so the registry
+# listing answers upstream's empty-registry "[ ]" exactly.
+say "psu registry"
+ctl wait 12 >/dev/null
+replies
+EMPTY_REG=$(ctl messages 16 | jq -r '.chat[]' | grep -Fx "[ ]" || true)
+echo "  empty registry reply (parsed): $EMPTY_REG"
+[ -n "$EMPTY_REG" ] || fail "an empty registry did not answer '[ ]': $(ctl messages 16 | jq -c .chat)"
+
 echo "== A: the unit item registers and is held =="
 ctl command "item replace entity @s hotbar.0 with $UNIT 1" >/dev/null
 ctl wait 4 >/dev/null
@@ -377,6 +470,7 @@ sneak_click left west
 DIAMONDS=$(container_count "$CHEST_X" 101 0 minecraft:diamond)
 COBBLE=$(container_count "$CHEST_X" 101 0 minecraft:cobblestone)
 if [ "$SELFTEST" = 1 ]; then
+    echo "(selftest, must fail)"
     echo "(selftest: asserting the chest still holds 254 diamonds)"
     [ "$DIAMONDS" = 254 ] || fail "selftest: the chest holds $DIAMONDS diamonds, the flipped expectation fails as it must"
 fi
@@ -471,7 +565,8 @@ MENU_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:co
 [ "$MENU_COBBLE" = 10 ] || fail "the menu shows $MENU_COBBLE cobblestone, expected 10"
 DSLOT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:diamond") | .slot] | first // empty' <<<"$MENU")
 [ -n "$DSLOT" ] || fail "no diamond slot in the unit menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU")"
-SHOT=${PSU_MENU_PNG:-/tmp/opencode/pocketstorage-menu.png}
+SHOT=${PSU_MENU_PNG:-${SHOT_DIR:-/tmp/opencode}/pocketstorage-menu.png}
+mkdir -p "$(dirname "$SHOT")"
 ctl screenshot "$SHOT" >/dev/null 2>&1 || echo "  (the menu screenshot did not run)"
 echo "  menu screenshot: $SHOT"
 echo "== K withdraw: click the diamond slot takes one stack onto the cursor =="
@@ -666,33 +761,33 @@ UNIT_PT=$(slot_centre slot-0)
 DIAMOND_PT=$(slot_centre slot-1)
 echo "  hover points (parsed ui bounds): unit slot-0 at $UNIT_PT, diamond slot-1 at $DIAMOND_PT"
 [ -n "$UNIT_PT" ] && [ -n "$DIAMOND_PT" ] || fail "no parsed ui bounds for the hotbar slots: $(jq -c '.widgets[]? | select(.id | startswith("slot-")) | {id, bounds}' <<<"$UI_M" | head -c 600)"
-SHOT_DIR=${PSU_TOOLTIP_PNG_DIR:-/tmp/opencode/pocketstorage-tooltip}
-mkdir -p "$SHOT_DIR"
+TOOLTIP_SHOTS=${PSU_TOOLTIP_PNG_DIR:-${SHOT_DIR:-/tmp/opencode}/pocketstorage-tooltip}
+mkdir -p "$TOOLTIP_SHOTS"
 hover_at() { # hover_at "X Y"
     ctl scroll-at $1 0 >/dev/null
     ctl wait 14 >/dev/null
 }
 echo "== M hover 1: unit slot, no Shift (expect only the press-Shift prompt) =="
 hover_at "$UNIT_PT"
-ctl screenshot "$SHOT_DIR/tooltip-noshift.png" >/dev/null 2>&1 || fail "the no-shift hover screenshot did not run"
-echo "  no-shift unit hover screenshot: $SHOT_DIR/tooltip-noshift.png"
+ctl screenshot "$TOOLTIP_SHOTS/tooltip-noshift.png" >/dev/null 2>&1 || fail "the no-shift hover screenshot did not run"
+echo "  no-shift unit hover screenshot: $TOOLTIP_SHOTS/tooltip-noshift.png"
 echo "== M hover 2: unit slot, Shift held (expect capacity line + both hints) =="
 ctl key shift down >/dev/null
 ctl wait 4 >/dev/null
 hover_at "$UNIT_PT"
-ctl screenshot "$SHOT_DIR/tooltip-unit.png" >/dev/null 2>&1 || fail "the unit hover screenshot did not run"
-echo "  shift-held unit hover screenshot: $SHOT_DIR/tooltip-unit.png"
+ctl screenshot "$TOOLTIP_SHOTS/tooltip-unit.png" >/dev/null 2>&1 || fail "the unit hover screenshot did not run"
+echo "  shift-held unit hover screenshot: $TOOLTIP_SHOTS/tooltip-unit.png"
 echo "== M hover 3: plain diamond slot, Shift still held (expect neither line) =="
 hover_at "$DIAMOND_PT"
-ctl screenshot "$SHOT_DIR/tooltip-diamond.png" >/dev/null 2>&1 || fail "the diamond hover screenshot did not run"
-echo "  shift-held diamond hover screenshot: $SHOT_DIR/tooltip-diamond.png"
+ctl screenshot "$TOOLTIP_SHOTS/tooltip-diamond.png" >/dev/null 2>&1 || fail "the diamond hover screenshot did not run"
+echo "  shift-held diamond hover screenshot: $TOOLTIP_SHOTS/tooltip-diamond.png"
 ctl key shift up >/dev/null
 ctl wait 4 >/dev/null
 ctl close >/dev/null
 ctl wait 8 >/dev/null
 for f in tooltip-noshift tooltip-unit tooltip-diamond; do
-    [ -s "$SHOT_DIR/$f.png" ] || fail "the $f screenshot is missing or empty: $SHOT_DIR/$f.png"
-    echo "  $f.png: $(stat -c%s "$SHOT_DIR/$f.png") bytes"
+    [ -s "$TOOLTIP_SHOTS/$f.png" ] || fail "the $f screenshot is missing or empty: $TOOLTIP_SHOTS/$f.png"
+    echo "  $f.png: $(stat -c%s "$TOOLTIP_SHOTS/$f.png") bytes"
 done
 # Tooltip-box pixel differential: count the dark-purple tooltip fill pixels
 # in each frame. The window, icons and cursor slot are the same in all three;
@@ -714,9 +809,9 @@ for y in range(h):
 print(n)
 PY
 }
-BOX_NOSHIFT=$(tooltip_box_px "$SHOT_DIR/tooltip-noshift.png")
-BOX_UNIT=$(tooltip_box_px "$SHOT_DIR/tooltip-unit.png")
-BOX_DIAMOND=$(tooltip_box_px "$SHOT_DIR/tooltip-diamond.png")
+BOX_NOSHIFT=$(tooltip_box_px "$TOOLTIP_SHOTS/tooltip-noshift.png")
+BOX_UNIT=$(tooltip_box_px "$TOOLTIP_SHOTS/tooltip-unit.png")
+BOX_DIAMOND=$(tooltip_box_px "$TOOLTIP_SHOTS/tooltip-diamond.png")
 echo "  tooltip-box dark pixels: unit(shift)=$BOX_UNIT noshift=$BOX_NOSHIFT diamond(shift)=$BOX_DIAMOND"
 if [ "$TOOLTIP_SELFTEST" = 1 ]; then
     echo "(tooltip-selftest: asserting the diamond box is at least the unit box)"
@@ -836,17 +931,17 @@ echo "  hover points (parsed ui bounds): unit slot-$UNIT_SLOT at $UNIT_PT_N, dia
 ctl key shift down >/dev/null
 ctl wait 4 >/dev/null
 hover_at "$UNIT_PT_N"
-ctl screenshot "$SHOT_DIR/tooltip-uuid.png" >/dev/null 2>&1 || fail "the advanced unit hover screenshot did not run"
-echo "  advanced unit hover screenshot: $SHOT_DIR/tooltip-uuid.png"
+ctl screenshot "$TOOLTIP_SHOTS/tooltip-uuid.png" >/dev/null 2>&1 || fail "the advanced unit hover screenshot did not run"
+echo "  advanced unit hover screenshot: $TOOLTIP_SHOTS/tooltip-uuid.png"
 hover_at "$DIAMOND_PT_N"
-ctl screenshot "$SHOT_DIR/tooltip-uuid-diamond.png" >/dev/null 2>&1 || fail "the advanced diamond hover screenshot did not run"
-echo "  advanced diamond hover screenshot: $SHOT_DIR/tooltip-uuid-diamond.png"
+ctl screenshot "$TOOLTIP_SHOTS/tooltip-uuid-diamond.png" >/dev/null 2>&1 || fail "the advanced diamond hover screenshot did not run"
+echo "  advanced diamond hover screenshot: $TOOLTIP_SHOTS/tooltip-uuid-diamond.png"
 ctl key shift up >/dev/null
 ctl wait 4 >/dev/null
 ctl close >/dev/null
 ctl wait 8 >/dev/null
-BOX_UUID_UNIT=$(tooltip_box_px "$SHOT_DIR/tooltip-uuid.png")
-BOX_UUID_DIAMOND=$(tooltip_box_px "$SHOT_DIR/tooltip-uuid-diamond.png")
+BOX_UUID_UNIT=$(tooltip_box_px "$TOOLTIP_SHOTS/tooltip-uuid.png")
+BOX_UUID_DIAMOND=$(tooltip_box_px "$TOOLTIP_SHOTS/tooltip-uuid-diamond.png")
 echo "  tooltip-box dark pixels: unit(advanced)=$BOX_UUID_UNIT diamond(advanced)=$BOX_UUID_DIAMOND noshift-off=$BOX_NOSHIFT"
 [ "$BOX_UUID_UNIT" -gt "$BOX_UUID_DIAMOND" ] \
     || fail "the advanced unit tooltip box ($BOX_UUID_UNIT dark px) is not larger than the plain diamond's ($BOX_UUID_DIAMOND dark px) — the ID line was not drawn"
@@ -1343,7 +1438,304 @@ read_unit
 [ "$COMPONENT" = "$A_COMPONENT_R0" ] \
     || fail "the held first unit's component changed through phase R: $COMPONENT, expected byte-identical $A_COMPONENT_R0"
 echo "  the held first unit's parsed component is byte-identical untouched through phase R: $COMPONENT"
-echo "quickmove PASS: shift-clicking B's cobblestone slot in its by-uuid menu gave exactly that stack to the inventory (parsed B 12 -> 5 dirt-only, loose cobblestone +7, still-open title '1 of 8 kinds, 5 items') while the held first unit stayed byte-identical; an empty-slot shift-click moved nothing (title/unit/loose exact) and the dirt stack shift-clicked out the same way (still-open title '0 of 8 kinds, 0 items', B empty, loose dirt +5)"
+echo "quickmove PASS: shift-clicking B's cobblestone slot in its by-uuid menu gave exactly that stack to the inventory (parsed B 12 -> 5 dirt-only, loose cobblestone +7, still-open title '1 of 8 kinds, 5 items') while the held first unit stayed byte-identical; an empty-slot shift-click moves nothing (title/unit/loose exact) and the dirt stack shift-clicked out the same way (still-open title '0 of 8 kinds, 0 items', B empty, loose dirt +5)"
+
+echo "== S: shift-clicking a player slot deposits what fits, the remainder stays =="
+# B is empty after R. Fill its cobblestone slot to 255 by pickup deposits,
+# right-withdraw 5 (one at a time) to leave exactly 250/255, then shift-click
+# a 64-stack from a player slot: upstream would void the overflow past 250,
+# the port deposits 5 and leaves 59 in that same player slot.
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+A_COMPONENT_S0=$COMPONENT
+[ "$A_COMPONENT_S0" = "$A_COMPONENT_R0" ] \
+    || fail "the held first unit changed before phase S: $A_COMPONENT_S0, expected byte-identical $A_COMPONENT_R0"
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_S=$(ctl screen)
+jq -e '.screen == "container"' <<<"$MENU_S" >/dev/null \
+    || fail "/psu open $BYUUID_B did not open a container menu for the fill: $(jq -c '{screen, container}' <<<"$MENU_S")"
+TITLE_S=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S")
+[ "$TITLE_S" = "$UNIT: 0 of $SLOTS kinds, 0 items" ] \
+    || fail "the fill menu title is '$TITLE_S', expected '$UNIT: 0 of $SLOTS kinds, 0 items' (B empty after phase R)"
+USLOT_S=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | first // empty' <<<"$MENU_S")
+[ -n "$USLOT_S" ] || fail "no first unit slot in the fill menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_S")"
+FILL_EXPECT=(64 128 192 255)
+for n in 0 1 2 3; do
+    ctl command "give @s minecraft:cobblestone 64" >/dev/null
+    ctl wait 6 >/dev/null
+    MENU_S=$(ctl screen)
+    PSLOT_S=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU_S")
+    [ -n "$PSLOT_S" ] || fail "no 64-cobblestone player stack for fill deposit $((n + 1)): $(jq -c '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone")]' <<<"$MENU_S")"
+    ctl click-slot "$PSLOT_S" >/dev/null
+    ctl wait 8 >/dev/null
+    ctl click-slot "$USLOT_S" >/dev/null
+    ctl wait 12 >/dev/null
+    MENU_S=$(ctl screen)
+    TITLE_S=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S")
+    [ "$TITLE_S" = "$UNIT: 1 of $SLOTS kinds, ${FILL_EXPECT[$n]} items" ] \
+        || fail "after fill deposit $((n + 1)) the title is '$TITLE_S', expected '$UNIT: 1 of $SLOTS kinds, ${FILL_EXPECT[$n]} items'"
+done
+echo "  B filled to 255 cobblestone by pickup deposits (titles 64/128/192/255 exact)"
+# Park the 1-stack the last deposit left on the cursor: closing the menu
+# returns the carried stack to the inventory (phase P's proven form; a
+# pickup click merging cursor-into-player-slot is not a path this menu
+# executes). Reopen for the right-withdraws.
+MENU_S=$(ctl screen)
+CARRIED_S_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_S")
+if [ "$CARRIED_S_COUNT" != 0 ]; then
+    ctl close >/dev/null
+    ctl wait 8 >/dev/null
+    say "psu open $BYUUID_B"
+    ctl wait 12 >/dev/null
+    MENU_S=$(ctl screen)
+    USLOT_S=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | first // empty' <<<"$MENU_S")
+    CARRIED_S_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_S")
+    [ "$CARRIED_S_COUNT" = 0 ] || fail "the cursor still carries $CARRIED_S_COUNT after closing with the deposit remainder, expected empty (the stack back in the inventory)"
+fi
+echo "== S setup: right-withdraw 5 so B holds exactly 250/255 =="
+for i in 1 2 3 4 5; do
+    ctl click-slot "$USLOT_S" right >/dev/null
+    ctl wait 8 >/dev/null
+    MENU_S=$(ctl screen)
+    CARRIED_S_ITEM=$(jq -r '(.carried // .cursor // {}).item // ""' <<<"$MENU_S")
+    CARRIED_S_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_S")
+    [ "$CARRIED_S_ITEM" = "minecraft:cobblestone" ] && [ "$CARRIED_S_COUNT" = 1 ] \
+        || fail "right-withdraw $i put $CARRIED_S_ITEM x$CARRIED_S_COUNT on the cursor, expected exactly 1 cobblestone"
+    ctl close >/dev/null
+    ctl wait 8 >/dev/null
+    say "psu open $BYUUID_B"
+    ctl wait 12 >/dev/null
+    MENU_S=$(ctl screen)
+    USLOT_S=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | first // empty' <<<"$MENU_S")
+    TITLE_SW=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S")
+    [ "$TITLE_SW" = "$UNIT: 1 of $SLOTS kinds, $((255 - i)) items" ] \
+        || fail "after right-withdraw $i the reopened title is '$TITLE_SW', expected '$UNIT: 1 of $SLOTS kinds, $((255 - i)) items'"
+done
+MENU_S=$(ctl screen)
+TITLE_S=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S")
+[ "$TITLE_S" = "$UNIT: 1 of $SLOTS kinds, 250 items" ] \
+    || fail "after the right-withdraws the title is '$TITLE_S', expected '$UNIT: 1 of $SLOTS kinds, 250 items' (B at 250/255)"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:cobblestone" ] && [ "${S0_COUNT:-}" = 250 ] && [ "$TOTAL" = 250 ] && [ "$KINDS" = 1 ] \
+    || fail "B before the shift-click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly 250 cobblestone"
+B_COMPONENT_S0=$COMPONENT
+echo "  B parsed before the shift-click: $B_COMPONENT_S0"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_S0" ] \
+    || fail "the held first unit changed during the fill: $COMPONENT, expected byte-identical $A_COMPONENT_S0"
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 6 >/dev/null
+LOOSE_COBBLE_S0=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+echo "  loose cobblestone before the shift-click (incl. the fresh 64): $LOOSE_COBBLE_S0"
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_S=$(ctl screen)
+TITLE_S=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S")
+[ "$TITLE_S" = "$UNIT: 1 of $SLOTS kinds, 250 items" ] \
+    || fail "the quick-move-in menu title is '$TITLE_S', expected '$UNIT: 1 of $SLOTS kinds, 250 items' before the shift-click"
+PSLOT_S64=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU_S")
+[ -n "$PSLOT_S64" ] || fail "no 64-cobblestone player stack to shift-click: $(jq -c '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone")]' <<<"$MENU_S")"
+EXPECT_S_TOTAL=255
+if [ "$QUICKMOVEIN_SELFTEST" = 1 ]; then
+    EXPECT_S_TOTAL=1254
+    echo "(quickmovein-selftest: expecting the still-open title to total $EXPECT_S_TOTAL items after the shift-click)"
+fi
+echo "== S quick-move-in: shift-click the 64-cobblestone player slot (menu slot $PSLOT_S64) =="
+ctl click-slot "$PSLOT_S64" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_S2=$(ctl screen)
+echo "  still-open menu after the shift-click: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(((.slot >= 300) or (.slot == '$PSLOT_S64')) and ((.item // "") != "")) | {slot, item, count}], carried: (.carried // .cursor // null)}' <<<"$MENU_S2")"
+jq -e '.screen == "container"' <<<"$MENU_S2" >/dev/null \
+    || fail "the menu is no longer open after the shift-click: $(jq -c '{screen}' <<<"$MENU_S2")"
+TITLE_S2=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S2")
+[ "$TITLE_S2" = "$UNIT: 1 of $SLOTS kinds, $EXPECT_S_TOTAL items" ] \
+    || fail "the still-open menu title after the shift-click is '$TITLE_S2', expected '$UNIT: 1 of $SLOTS kinds, $EXPECT_S_TOTAL items' (250 topped up by exactly 5)"
+if [ "$QUICKMOVEIN_SELFTEST" = 1 ]; then
+    fail "quickmovein-selftest: the still-open title matched the flipped total $EXPECT_S_TOTAL, the flipped expectation fails as it must"
+fi
+MENU_S2_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .count] | first // 0' <<<"$MENU_S2")
+[ "$MENU_S2_COBBLE" = 64 ] \
+    || fail "the still-open menu shows cobblestone $MENU_S2_COBBLE, expected the 64-capped view of 255"
+MENU_S2_REMAINDER=$(jq -r --argjson slot "$PSLOT_S64" '[.slots[]? | select(.slot == $slot) | .count] | first // 0' <<<"$MENU_S2")
+[ "$MENU_S2_REMAINDER" = 59 ] \
+    || fail "the clicked player slot shows $MENU_S2_REMAINDER after the shift-click, expected exactly 59 remaining (64 - 5 deposited; upstream would have voided the 59)"
+CARRIED_S2_ITEM=$(jq -r '(.carried // .cursor // {}).item // ""' <<<"$MENU_S2")
+CARRIED_S2_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_S2")
+echo "  carried after the shift-click (parsed): $CARRIED_S2_ITEM x$CARRIED_S2_COUNT; clicked player slot remainder: $MENU_S2_REMAINDER"
+[ -z "$CARRIED_S2_ITEM" ] && [ "$CARRIED_S2_COUNT" = 0 ] \
+    || fail "the cursor is not empty after the shift-click: $CARRIED_S2_ITEM x$CARRIED_S2_COUNT, expected empty"
+SHOT_S=${PSU_QUICKMOVEIN_PNG:-/tmp/opencode/pocketstorage-quickmovein-menu.png}
+ctl screenshot "$SHOT_S" >/dev/null 2>&1 || echo "  (the quick-move-in screenshot did not run)"
+echo "  quick-move-in menu screenshot (still open, post-shift-click): $SHOT_S"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+LOOSE_COBBLE_S1=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+[ "$LOOSE_COBBLE_S1" = $((LOOSE_COBBLE_S0 - 5)) ] \
+    || fail "loose cobblestone is $LOOSE_COBBLE_S1 after the shift-click and close, expected $((LOOSE_COBBLE_S0 - 5)) (exactly the 5 deposited left the inventory)"
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:cobblestone" ] && [ "${S0_COUNT:-}" = 255 ] && [ "$TOTAL" = 255 ] \
+    || fail "B after the shift-click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly 255 cobblestone (250 + 5)"
+echo "  B after the shift-click (parsed): $COMPONENT"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_S0" ] \
+    || fail "the held first unit's component changed through the shift-click: $COMPONENT, expected byte-identical $A_COMPONENT_S0"
+echo "== S differential: a full matching slot takes nothing, the stack stays whole =="
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 6 >/dev/null
+LOOSE_COBBLE_S2=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+say "psu open $BYUUID_B"
+ctl wait 12 >/dev/null
+MENU_S3=$(ctl screen)
+TITLE_S3=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S3")
+[ "$TITLE_S3" = "$UNIT: 1 of $SLOTS kinds, 255 items" ] \
+    || fail "the differential menu title is '$TITLE_S3', expected '$UNIT: 1 of $SLOTS kinds, 255 items' before the full-slot shift-click"
+PSLOT_S64B=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU_S3")
+[ -n "$PSLOT_S64B" ] || fail "no 64-cobblestone player stack for the full-slot differential: $(jq -c '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone")]' <<<"$MENU_S3")"
+ctl click-slot "$PSLOT_S64B" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_S4=$(ctl screen)
+TITLE_S4=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_S4")
+echo "  still-open menu after the full-slot shift-click: $(jq -c --argjson slot "$PSLOT_S64B" '{title: [.title[]?.text], clicked: [.slots[]? | select(.slot == $slot)]}' <<<"$MENU_S4")"
+[ "$TITLE_S4" = "$UNIT: 1 of $SLOTS kinds, 255 items" ] \
+    || fail "the full-slot shift-click changed the title to '$TITLE_S4', expected '255 items' unchanged (nothing deposited, nothing voided)"
+MENU_S4_REMAINDER=$(jq -r --argjson slot "$PSLOT_S64B" '[.slots[]? | select(.slot == $slot) | .count] | first // 0' <<<"$MENU_S4")
+[ "$MENU_S4_REMAINDER" = 64 ] \
+    || fail "the differential player slot shows $MENU_S4_REMAINDER, expected exactly 64 unchanged (upstream would have voided the whole stack into the full slot)"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+LOOSE_COBBLE_S3=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+[ "$LOOSE_COBBLE_S3" = "$LOOSE_COBBLE_S2" ] \
+    || fail "loose cobblestone is $LOOSE_COBBLE_S3 after the differential, expected $LOOSE_COBBLE_S2 unchanged"
+ctl select 2 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_COUNT:-}" = 255 ] && [ "$TOTAL" = 255 ] \
+    || fail "B changed through the full-slot differential (${S0_ITEM:-nothing} x${S0_COUNT:-0}, $TOTAL items), expected 255 cobblestone unchanged"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_S0" ] \
+    || fail "the held first unit's component changed through phase S: $COMPONENT, expected byte-identical $A_COMPONENT_S0"
+echo "quickmovein PASS: shift-clicking a 64-cobblestone player stack against B at 250/255 deposited exactly 5 (parsed B 250 -> 255, loose cobblestone -5 exact, still-open title '1 of 8 kinds, 255 items') and left exactly 59 in the same player slot while the held first unit stayed byte-identical; against the now-full slot the same shift-click deposited nothing and left the whole 64 in place (title/unit/loose exact)"
+
+echo "== T: shift-clicking a player slot into a dirt-only unit takes the first empty slot =="
+# A fresh third unit C holds only dirt (slot 0): no matching cobblestone slot
+# exists, so upstream's insertItemSlotless falls to its first-empty branch.
+# Holding A, open C by UUID and shift-click a 64-cobblestone player stack:
+# C's parsed component gains exactly 64 cobblestone at slot 0, the clicked
+# player slot empties, and the still-open title follows.
+ctl command "item replace entity @s hotbar.2 with $UNIT 1" >/dev/null
+ctl wait 6 >/dev/null
+ctl select 3 >/dev/null
+ctl wait 6 >/dev/null
+read_unit
+[ "$HELD" = "$UNIT" ] || fail "the fresh third unit is '$HELD', expected $UNIT"
+ctl command "give @s minecraft:dirt 5" >/dev/null
+ctl wait 6 >/dev/null
+say "psu put minecraft:dirt 5"
+ctl wait 12 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:dirt" ] && [ "${S0_COUNT:-}" = 5 ] && [ "$TOTAL" = 5 ] && [ "$KINDS" = 1 ] \
+    || fail "the fresh unit before the shift-click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly 5 dirt and nothing else"
+C_COMPONENT_T0=$COMPONENT
+C_UUID_T=$(hotbar_uuid 2)
+[ -n "$C_UUID_T" ] || C_UUID_T=$UUID
+[ -n "$C_UUID_T" ] || fail "the fresh unit has no parsed uuid after minting: component $COMPONENT"
+echo "  dirt-only unit before the shift-click (parsed): $C_COMPONENT_T0 uuid $C_UUID_T"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+A_COMPONENT_T0=$COMPONENT
+[ "$A_COMPONENT_T0" = "$A_COMPONENT_S0" ] \
+    || fail "the held first unit changed before phase T: $A_COMPONENT_T0, expected byte-identical $A_COMPONENT_S0"
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 6 >/dev/null
+LOOSE_COBBLE_T0=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+echo "  loose cobblestone before the shift-click (incl. the fresh 64): $LOOSE_COBBLE_T0"
+say "psu open $C_UUID_T"
+ctl wait 12 >/dev/null
+MENU_T=$(ctl screen)
+echo "  first-empty menu screen: $(jq -c '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}]}' <<<"$MENU_T")"
+jq -e '.screen == "container"' <<<"$MENU_T" >/dev/null \
+    || fail "/psu open $C_UUID_T did not open a container menu for the first-empty shift-click: $(jq -c '{screen, container}' <<<"$MENU_T")"
+TITLE_T=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_T")
+[ "$TITLE_T" = "$UNIT: 1 of $SLOTS kinds, 5 items" ] \
+    || fail "the first-empty menu title is '$TITLE_T', expected '$UNIT: 1 of $SLOTS kinds, 5 items' before the shift-click"
+MENU_T_DIRT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:dirt") | .count] | first // 0' <<<"$MENU_T")
+[ "$MENU_T_DIRT" = 5 ] \
+    || fail "the first-empty menu shows dirt $MENU_T_DIRT, expected 5 (dirt-only)"
+USLOT_T=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | first // empty' <<<"$MENU_T")
+[ -n "$USLOT_T" ] || fail "no first unit slot in the first-empty menu: $(jq -c '[.slots[]? | select(.slot >= 300)]' <<<"$MENU_T")"
+PSLOT_T64=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU_T")
+[ -n "$PSLOT_T64" ] || fail "no 64-cobblestone player stack to shift-click: $(jq -c '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone")]' <<<"$MENU_T")"
+EXPECT_T_TOTAL=69
+if [ "$QUICKMOVEINEMPTY_SELFTEST" = 1 ]; then
+    EXPECT_T_TOTAL=1068
+    echo "(quickmoveinempty-selftest: expecting the still-open title to total $EXPECT_T_TOTAL items after the shift-click)"
+fi
+echo "== T quick-move-in empty: shift-click the 64-cobblestone player slot (menu slot $PSLOT_T64) =="
+ctl click-slot "$PSLOT_T64" shift >/dev/null
+ctl wait 12 >/dev/null
+MENU_T2=$(ctl screen)
+echo "  still-open menu after the shift-click: $(jq -c --argjson slot "$PSLOT_T64" '{screen, title: [.title[]?.text], rows: [.slots[]? | select(.slot >= 300 and ((.item // "") != "")) | {slot, item, count}], clicked: [.slots[]? | select(.slot == $slot)], carried: (.carried // .cursor // null)}' <<<"$MENU_T2")"
+jq -e '.screen == "container"' <<<"$MENU_T2" >/dev/null \
+    || fail "the menu is no longer open after the shift-click: $(jq -c '{screen}' <<<"$MENU_T2")"
+TITLE_T2=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU_T2")
+[ "$TITLE_T2" = "$UNIT: 2 of $SLOTS kinds, $EXPECT_T_TOTAL items" ] \
+    || fail "the still-open menu title after the shift-click is '$TITLE_T2', expected '$UNIT: 2 of $SLOTS kinds, $EXPECT_T_TOTAL items' (dirt 5 + the deposited 64)"
+if [ "$QUICKMOVEINEMPTY_SELFTEST" = 1 ]; then
+    fail "quickmoveinempty-selftest: the still-open title matched the flipped total $EXPECT_T_TOTAL, the flipped expectation fails as it must"
+fi
+MENU_T2_COBBLE=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:cobblestone") | .count] | first // 0' <<<"$MENU_T2")
+MENU_T2_DIRT=$(jq -r '[.slots[]? | select(.slot >= 300 and .item == "minecraft:dirt") | .count] | first // 0' <<<"$MENU_T2")
+[ "$MENU_T2_COBBLE" = 64 ] && [ "$MENU_T2_DIRT" = 5 ] \
+    || fail "the still-open menu shows cobblestone $MENU_T2_COBBLE / dirt $MENU_T2_DIRT after the shift-click, expected 64 / 5"
+MENU_T2_FIRST=$(jq -r --argjson slot "$USLOT_T" '[.slots[]? | select(.slot == $slot) | .item] | first // ""' <<<"$MENU_T2")
+MENU_T2_SECOND=$(jq -r --argjson slot "$((USLOT_T + 1))" '[.slots[]? | select(.slot == $slot) | .item] | first // ""' <<<"$MENU_T2")
+[ "$MENU_T2_FIRST" = "minecraft:dirt" ] && [ "$MENU_T2_SECOND" = "minecraft:cobblestone" ] \
+    || fail "the first empty slot did not take the stack: slot index 0 shows '$MENU_T2_FIRST', index 1 shows '$MENU_T2_SECOND', expected dirt / cobblestone (dirt already held index 0, so index 1 was the first empty slot)"
+MENU_T2_CLICKED=$(jq -r --argjson slot "$PSLOT_T64" '[.slots[]? | select(.slot == $slot) | .count] | first // 0' <<<"$MENU_T2")
+[ "$MENU_T2_CLICKED" = 0 ] \
+    || fail "the clicked player slot shows $MENU_T2_CLICKED after the shift-click, expected empty (the whole 64 deposited)"
+CARRIED_T2_ITEM=$(jq -r '(.carried // .cursor // {}).item // ""' <<<"$MENU_T2")
+CARRIED_T2_COUNT=$(jq -r '(.carried // .cursor // {}).count // 0' <<<"$MENU_T2")
+echo "  carried after the shift-click (parsed): $CARRIED_T2_ITEM x$CARRIED_T2_COUNT; clicked player slot count: $MENU_T2_CLICKED"
+[ -z "$CARRIED_T2_ITEM" ] && [ "$CARRIED_T2_COUNT" = 0 ] \
+    || fail "the cursor is not empty after the shift-click: $CARRIED_T2_ITEM x$CARRIED_T2_COUNT, expected empty"
+SHOT_T=${PSU_QUICKMOVEINEMPTY_PNG:-/tmp/opencode/pocketstorage-quickmoveinempty-menu.png}
+ctl screenshot "$SHOT_T" >/dev/null 2>&1 || echo "  (the first-empty screenshot did not run)"
+echo "  first-empty menu screenshot (still open, post-shift-click): $SHOT_T"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+LOOSE_COBBLE_T1=$(ctl inventory | jq -r '.counts["minecraft:cobblestone"] // 0')
+[ "$LOOSE_COBBLE_T1" = $((LOOSE_COBBLE_T0 - 64)) ] \
+    || fail "loose cobblestone is $LOOSE_COBBLE_T1 after the shift-click and close, expected $((LOOSE_COBBLE_T0 - 64)) (the deposited 64 left the inventory)"
+ctl select 3 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:dirt" ] && [ "${S0_COUNT:-}" = 5 ] \
+    && [ "${S1_ITEM:-}" = "minecraft:cobblestone" ] && [ "${S1_COUNT:-}" = 64 ] \
+    && [ "$TOTAL" = 69 ] && [ "$KINDS" = 2 ] \
+    || fail "the dirt-only unit after the shift-click holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} + ${S1_ITEM:-nothing} x${S1_COUNT:-0} ($TOTAL items), expected exactly 5 dirt at slot 0 + 64 cobblestone at slot 1 (the first empty slot) = 69"
+echo "  the unit after the shift-click (parsed): $COMPONENT"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_T0" ] \
+    || fail "the held first unit's component changed through phase T: $COMPONENT, expected byte-identical $A_COMPONENT_T0"
+echo "quickmoveinempty PASS: shift-clicking a 64-cobblestone player stack against a dirt-only unit deposited the whole stack into its first empty slot (parsed component slot 0 = 5 dirt, slot 1 = 64 cobblestone (the first empty slot), total 69, loose cobblestone -64 exact, still-open title '2 of 8 kinds, 69 items', clicked player slot empty) while the held first unit stayed byte-identical"
 
 echo "== I: a locked chest refuses both transfers =="
 # A container's vanilla lock (`BlockEntity.lock`, set here with `data merge block`) is the
@@ -1404,4 +1796,744 @@ ctl wait 6 >/dev/null
 python3 "$PORT/tools/craft_upgrade.py" "$SOCK" "$CTL" $((X0 + 4)) 101 0 || fail "the recipe/upgrade check failed"
 echo "recipes PASS"
 
-echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu, and a click in that by-uuid menu moves the named second unit only (its cobblestone stack out, the held first unit byte-identical) with /psu list <uuid> answering its exact post-click totals and refusing an unknown uuid, and a click that moves items re-titles the still-open by-uuid menu in place (withdraw to 1 kind, 5 items and deposit back to 2 kinds, 12 items, both read parsed without closing, the withdrawn stack staying on the cursor and the held first unit byte-identical, and shift-clicking a unit slot gives its stack to the inventory (cobblestone out with the still-open title following, an empty-slot shift-click moving nothing, and the last kind out to an empty unit, the held first unit byte-identical throughout)"
+echo "== U: the world registry recovers a dropped unit by its UUID =="
+# A fresh unit D is minted and filled (its inventory tick registers it as
+# carried), dropped in the arena (its item spawn re-registers it as
+# dropped at that position), and then recovered with `/psu recover
+# <uuid>`: the exact dropped stack, byte-identical component, back in
+# the inventory and gone from the ground. The registry file itself is
+# parsed in-script, so the recording is proven, not inferred.
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl command "gamemode creative @s" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run kill @e[type=item]" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "item replace entity @s hotbar.4 with $UNIT 1" >/dev/null
+ctl wait 6 >/dev/null
+ctl select 5 >/dev/null
+ctl wait 6 >/dev/null
+ctl command "give @s minecraft:cobblestone 7" >/dev/null
+ctl wait 6 >/dev/null
+say "psu put minecraft:cobblestone 7"
+ctl wait 12 >/dev/null
+read_unit
+[ "${S0_ITEM:-}" = "minecraft:cobblestone" ] && [ "${S0_COUNT:-}" = 7 ] && [ "$TOTAL" = 7 ] \
+    || fail "the fresh recovery unit holds ${S0_ITEM:-nothing} x${S0_COUNT:-0} ($TOTAL items), expected exactly 7 cobblestone"
+D_COMPONENT=$COMPONENT
+D_UUID=$(hotbar_uuid 4)
+[ -n "$D_UUID" ] || fail "the fresh recovery unit has no parsed uuid: $COMPONENT"
+echo "  recovery unit before the drop (parsed): $D_COMPONENT uuid $D_UUID"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+A_COMPONENT_U0=$COMPONENT
+ctl select 5 >/dev/null
+ctl wait 4 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 4.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl drop all >/dev/null
+ctl wait 20 >/dev/null
+DROP_U=$(ctl entities 8 | jq -c --arg unit "$UNIT" \
+    '[.entities[] | select(.kind == "item" and .item.item == $unit)] | first')
+[ -n "$DROP_U" ] && [ "$DROP_U" != null ] || fail "the dropped recovery unit is not on the ground: $(ctl inventory | jq -c .held)"
+eval "$(printf '%s' "$DROP_U" | python3 "$PORT/tools/unit_state.py")"
+[ "$HELD" = "$UNIT" ] && [ "$TOTAL" = 7 ] && [ "$UUID" = "$D_UUID" ] \
+    || fail "the dropped recovery stack reads $HELD x$TOTAL uuid '$UUID', expected $UNIT x7 uuid $D_UUID"
+echo "  dropped recovery stack (parsed): $COMPONENT uuid $UUID"
+REG_FILE=$(find "$SCRATCH" -path '*horizon-mod-data/pocketstorage/units.txt' 2>/dev/null | head -1)
+[ -n "$REG_FILE" ] || fail "no world registry file horizon-mod-data/pocketstorage/units.txt under $SCRATCH"
+echo "  registry file: $REG_FILE"
+REG_LINE=$(grep -F "$D_UUID" "$REG_FILE" || true)
+echo "  registry line for the dropped unit: $REG_LINE"
+case "$REG_LINE" in
+    "$D_UUID dropped minecraft:the_end "*) ;;
+    *) fail "the registry does not record the dropped unit at its true location: '$REG_LINE'" ;;
+esac
+EXPECT_U_TOTAL=7
+if [ "$RECOVER_SELFTEST" = 1 ]; then
+    EXPECT_U_TOTAL=999
+    echo "(recover-selftest: expecting the recovered unit to total $EXPECT_U_TOTAL items)"
+fi
+say "psu recover $D_UUID"
+ctl wait 12 >/dev/null
+replies
+RECOVER_LINE=$(ctl messages 16 | jq -r '.chat[]' | grep -m1 -Fx "Recovered the unit." || true)
+echo "  recover reply (parsed): $RECOVER_LINE"
+[ -n "$RECOVER_LINE" ] || fail "/psu recover $D_UUID drew no 'Recovered the unit.' reply: $(ctl messages 16 | jq -c .chat)"
+[ "$(ground_entities "$UNIT")" = 0 ] \
+    || fail "the dropped recovery unit is still on the ground after the recover (ground count $(ground_count "$UNIT"))"
+ctl select "$UNIT" >/dev/null
+ctl wait 6 >/dev/null
+read_unit
+[ "$COMPONENT" = "$D_COMPONENT" ] \
+    || fail "the recovered unit's component is $COMPONENT, expected byte-identical $D_COMPONENT"
+[ "$TOTAL" = "$EXPECT_U_TOTAL" ] \
+    || fail "the recovered unit totals $TOTAL items, expected $EXPECT_U_TOTAL (7 cobblestone dropped and recovered)"
+if [ "$RECOVER_SELFTEST" = 1 ]; then
+    fail "recover-selftest: the recovered unit matched the flipped total $EXPECT_U_TOTAL, the flipped expectation fails as it must"
+fi
+echo "  recovered unit (parsed): $COMPONENT uuid $UUID"
+echo "== U refusals: a carried unit and an unknown uuid are refused parsed, nothing changes =="
+say "psu recover $D_UUID"
+ctl wait 12 >/dev/null
+replies
+REFUSAL_U=$(ctl messages 16 | jq -r '.chat[]' | grep -m1 -Fx "Unknown UUID" || true)
+echo "  carried-refusal (parsed): $REFUSAL_U"
+[ -n "$REFUSAL_U" ] || fail "recovering the carried unit drew no 'Unknown UUID' refusal: $(ctl messages 16 | jq -c .chat)"
+D_COUNT=$(ctl inventory | jq -r --arg u "$D_UUID" '[.hotbar[], .main[]] | map(select((.components // "") | contains($u))) | length')
+[ "$D_COUNT" = 1 ] || fail "the carried recovery unit now appears $D_COUNT times, expected exactly 1 (recover must not duplicate a carried unit)"
+read_unit
+[ "$COMPONENT" = "$D_COMPONENT" ] \
+    || fail "the carried-refusal changed the recovery unit: $COMPONENT, expected byte-identical $D_COMPONENT"
+UNKNOWN_U="11111111-2222-4333-8444-555555555555"
+[ "$UNKNOWN_U" != "$D_UUID" ] || fail "the unknown-uuid fixture collides with the recovery unit"
+say "psu recover $UNKNOWN_U"
+ctl wait 12 >/dev/null
+replies
+REFUSAL_U2=$(ctl messages 16 | jq -r '.chat[]' | grep -m1 -Fx "Unknown UUID" || true)
+echo "  unknown-refusal (parsed): $REFUSAL_U2"
+[ -n "$REFUSAL_U2" ] || fail "recovering the unknown uuid $UNKNOWN_U drew no 'Unknown UUID' refusal: $(ctl messages 16 | jq -c .chat)"
+SCREEN_UU=$(ctl screen)
+echo "  screen after the recover refusals: $(jq -c '{screen}' <<<"$SCREEN_UU")"
+jq -e '.screen != "container"' <<<"$SCREEN_UU" >/dev/null \
+    || fail "a refused recover opened a menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$SCREEN_UU")"
+read_unit
+[ "$COMPONENT" = "$D_COMPONENT" ] \
+    || fail "the refusals changed the recovery unit: $COMPONENT, expected byte-identical $D_COMPONENT"
+ctl select 1 >/dev/null
+ctl wait 4 >/dev/null
+read_unit
+[ "$COMPONENT" = "$A_COMPONENT_U0" ] \
+    || fail "the held first unit's component changed through phase U: $COMPONENT, expected byte-identical $A_COMPONENT_U0"
+echo "recover PASS: the registry file recorded '$D_UUID dropped minecraft:the_end ...' for the dropped unit (parsed from units.txt), /psu recover $D_UUID gave the exact dropped stack back (component byte-identical, ground entity gone parsed, total $TOTAL) while the held first unit stayed byte-identical, and recovering the now-carried unit and an unknown uuid were both refused parsed ('Unknown UUID', no menu, no duplication, no state change)"
+
+echo "== V: the registry listing names each unit's accessing player =="
+# Unit D was minted in phase U (first access) and is opened here (last
+# access) by this player: units.txt must carry both accesses' player and
+# tick in its meta group, and `/psu registry` must answer the same names
+# and ticks under D's UUID prefix, parsed from the ctl messages.
+# `ctl state` carries no name at this pin; the system chat names the
+# player in its teleport/give lines (the integrateddynamics pattern).
+PLAYER_NAME=$(ctl messages 32 | jq -r '[.chat[] | select(test("Teleported Player[0-9]+ to")) | capture("Teleported (?<n>Player[0-9]+) to").n] | last // empty' || true)
+[ -n "$PLAYER_NAME" ] || PLAYER_NAME=$(ctl messages 32 | jq -r '[.chat[] | select(test("to Player[0-9]+$")) | capture("to (?<n>Player[0-9]+)$").n] | last // empty' || true)
+[ -n "$PLAYER_NAME" ] || fail "no system chat line names the player: $(ctl messages 32 | jq -c .chat)"
+echo "  accessing player (parsed from ctl messages): $PLAYER_NAME"
+say "psu open $D_UUID"
+ctl wait 12 >/dev/null
+SCREEN_V=$(ctl screen)
+echo "  screen after opening the recovery unit: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$SCREEN_V")"
+jq -e '.screen == "container"' <<<"$SCREEN_V" >/dev/null \
+    || fail "opening the recovery unit by uuid drew no menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$SCREEN_V")"
+ctl close >/dev/null 2>&1 || true
+ctl wait 6 >/dev/null
+REG_LINE_V=$(grep -F "$D_UUID" "$REG_FILE" || true)
+echo "  registry line after the open (parsed from units.txt): $REG_LINE_V"
+case "$REG_LINE_V" in
+    "$D_UUID carried "*" meta "*) ;;
+    *) fail "the registry line carries no access-metadata group for the opened unit: '$REG_LINE_V'" ;;
+esac
+META_REST=$(printf '%s' "$REG_LINE_V" | awk '{for (i = 1; i <= NF; i++) if ($i == "meta") {print $(i+1), $(i+2), $(i+3), $(i+4); exit}}')
+read -r META_FIRST META_FTICK META_LAST META_LTICK <<<"$META_REST"
+[ -n "${META_FIRST:-}" ] && [ -n "${META_LAST:-}" ] \
+    || fail "the registry meta group did not parse into player/tick fields: '$REG_LINE_V'"
+[[ "$META_FTICK" =~ ^-?[0-9]+$ ]] && [[ "$META_LTICK" =~ ^-?[0-9]+$ ]] \
+    || fail "the registry meta ticks are not numbers (first '$META_FTICK', last '$META_LTICK'): '$REG_LINE_V'"
+[ "$META_FIRST" = "$PLAYER_NAME" ] \
+    || fail "units.txt first-access player is '$META_FIRST', expected the accessing player '$PLAYER_NAME': '$REG_LINE_V'"
+[ "$META_LAST" = "$PLAYER_NAME" ] \
+    || fail "units.txt last-access player is '$META_LAST', expected the accessing player '$PLAYER_NAME': '$REG_LINE_V'"
+[ "$META_LTICK" -ge "$META_FTICK" ] \
+    || fail "the last-access tick $META_LTICK precedes the first-access tick $META_FTICK: '$REG_LINE_V'"
+say "psu registry"
+ctl wait 12 >/dev/null
+replies
+PREFIX8="${D_UUID%%-*}"
+PREFIX_LINE="${PREFIX8}..."
+# The listing is six lines per registered unit and this world holds
+# many by now, so fetch deep enough that D's block is in the window
+# wherever its UUID sorts.
+BLOCK_V=$(ctl messages 512 | jq -r --arg p "$PREFIX_LINE" '.chat | reverse | if index($p) then .[index($p):index($p) + 5][] else empty end')
+echo "  listing block for $PREFIX_LINE (parsed from ctl messages):"
+printf '%s\n' "$BLOCK_V" | sed 's/^/    /'
+OBS_FIRST_LINE=$(printf '%s\n' "$BLOCK_V" | sed -n '2p')
+OBS_FTICK=$(printf '%s\n' "$BLOCK_V" | sed -n '3p')
+OBS_LAST_LINE=$(printf '%s\n' "$BLOCK_V" | sed -n '4p')
+OBS_LTICK=$(printf '%s\n' "$BLOCK_V" | sed -n '5p')
+EXPECTED_FIRST_NAME=$PLAYER_NAME
+if [ "$REGMETA_SELFTEST" = 1 ]; then
+    EXPECTED_FIRST_NAME=NoSuchPlayer999
+    echo "(regmeta-selftest: expecting the listing to name $EXPECTED_FIRST_NAME)"
+fi
+[ "$OBS_FIRST_LINE" = "First: $EXPECTED_FIRST_NAME" ] \
+    || fail "the registry listing names the wrong first-access player: observed line '$OBS_FIRST_LINE' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_V)), expected 'First: $EXPECTED_FIRST_NAME' (accessing player $PLAYER_NAME, units.txt line: $REG_LINE_V)"
+[ "$OBS_LAST_LINE" = "Last: $PLAYER_NAME" ] \
+    || fail "the registry listing names the wrong last-access player: observed line '$OBS_LAST_LINE' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_V)), expected 'Last: $PLAYER_NAME' (units.txt line: $REG_LINE_V)"
+[ "$OBS_FTICK" = "$META_FTICK" ] \
+    || fail "the listing first-access tick '$OBS_FTICK' differs from units.txt '$META_FTICK' under '$PREFIX_LINE': '$REG_LINE_V'"
+[ "$OBS_LTICK" = "$META_LTICK" ] \
+    || fail "the listing last-access tick '$OBS_LTICK' differs from units.txt '$META_LTICK' under '$PREFIX_LINE': '$REG_LINE_V'"
+SEP_LINE=$(printf '=%.0s' $(seq 1 27))
+SEP_FOUND=$(ctl messages 32 | jq -r '.chat[]' | grep -Fx "$SEP_LINE" || true)
+[ -n "$SEP_FOUND" ] || fail "the registry listing drew no 27-'=' separator line: $(ctl messages 32 | jq -c .chat)"
+echo "regmeta PASS: units.txt records '$D_UUID carried ... meta $META_FIRST $META_FTICK $META_LAST $META_LTICK' (parsed from the file), and /psu registry answers under '$PREFIX_LINE' the lines '$OBS_FIRST_LINE' .. tick $OBS_FTICK and '$OBS_LAST_LINE' .. tick $OBS_LTICK (parsed from ctl messages), naming the accessing player $PLAYER_NAME exactly at both ends"
+
+echo "== V2: the registry filters answer only the matching player's blocks =="
+# Upstream's firstOpenedBy/lastOpenedBy (commands/List.java:28-33,81-115)
+# send a unit's block only when the recorded first (resp. last) accessing
+# player equals the queried name. This harness has one integrated player
+# and both touch sites (mint, open) name that player, so every recorded
+# unit's first and last are $PLAYER_NAME: the filtered reply must carry
+# exactly the blocks units.txt records for that name (counted in-script
+# from the file), D's block exact, and a non-matching name must answer
+# "[ ]" as the newest chat line. (Two-name exclusivity is unit-tested;
+# no record is fabricated here.)
+EXP_FIRST=$(awk -v p="$PLAYER_NAME" '{for (i = 1; i <= NF; i++) if ($i == "meta" && $(i+1) == p) c++} END {print c+0}' "$REG_FILE")
+EXP_LAST=$(awk -v p="$PLAYER_NAME" '{for (i = 1; i <= NF; i++) if ($i == "meta" && $(i+3) == p) c++} END {print c+0}' "$REG_FILE")
+echo "  units.txt records $EXP_FIRST unit(s) first opened by $PLAYER_NAME and $EXP_LAST last opened by it (parsed from the file)"
+[ "$EXP_FIRST" -ge 1 ] && [ "$EXP_LAST" -ge 1 ] \
+    || fail "units.txt records no access by $PLAYER_NAME to filter on: $(cat "$REG_FILE")"
+FILTER_EXPECTED_NAME=$PLAYER_NAME
+if [ "$REGFILTER_SELFTEST" = 1 ]; then
+    FILTER_EXPECTED_NAME=NoSuchPlayer999
+    echo "(regfilter-selftest: expecting the filter to name $FILTER_EXPECTED_NAME)"
+fi
+say "psu registry firstOpenedBy $PLAYER_NAME"
+ctl wait 12 >/dev/null
+replies
+BLOCK_F=$(ctl messages 512 | jq -r --arg p "$PREFIX_LINE" '(.chat | reverse) as $c | (($c | reverse | index($p)) as $r | if $r == null then empty else ($c | length - 1 - $r) as $i | $c[$i:$i + 5][] end)')
+echo "  firstOpenedBy block for $PREFIX_LINE (parsed from ctl messages):"
+printf '%s\n' "$BLOCK_F" | sed 's/^/    /'
+OBS_F_FIRST=$(printf '%s\n' "$BLOCK_F" | sed -n '2p')
+OBS_F_LAST=$(printf '%s\n' "$BLOCK_F" | sed -n '4p')
+[ "$OBS_F_FIRST" = "First: $FILTER_EXPECTED_NAME" ] \
+    || fail "firstOpenedBy $PLAYER_NAME answered the wrong first-access player: observed line '$OBS_F_FIRST' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_F)), expected 'First: $FILTER_EXPECTED_NAME' (accessing player $PLAYER_NAME, units.txt line: $REG_LINE_V)"
+[ "$OBS_F_LAST" = "Last: $PLAYER_NAME" ] \
+    || fail "firstOpenedBy $PLAYER_NAME answered the wrong last-access player: observed line '$OBS_F_LAST' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_F)), expected 'Last: $PLAYER_NAME'"
+SEG_F=$(ctl messages 512 | jq -r --argjson n "$((EXP_FIRST * 6))" '.chat | reverse | .[length - $n:][]')
+SEG_F_HEADS=$(printf '%s\n' "$SEG_F" | grep -cE '^[0-9a-f]{8}\.\.\.$' || true)
+SEG_F_SEPS=$(printf '%s\n' "$SEG_F" | grep -cFx "$SEP_LINE" || true)
+SEG_F_FIRSTS=$(printf '%s\n' "$SEG_F" | grep -cFx "First: $PLAYER_NAME" || true)
+echo "  firstOpenedBy newest segment (parsed): $SEG_F_HEADS block(s) of $EXP_FIRST expected; separators $SEG_F_SEPS; 'First: $PLAYER_NAME' lines $SEG_F_FIRSTS"
+[ "$SEG_F_HEADS" = "$EXP_FIRST" ] && [ "$SEG_F_SEPS" = "$EXP_FIRST" ] && [ "$SEG_F_FIRSTS" = "$EXP_FIRST" ] \
+    || fail "firstOpenedBy $PLAYER_NAME segment is not exactly the $EXP_FIRST matching block(s): blocks=$SEG_F_HEADS separators=$SEG_F_SEPS first-lines=$SEG_F_FIRSTS (newest chat: $(ctl messages 16 | jq -c .chat))"
+say "psu registry lastOpenedBy $PLAYER_NAME"
+ctl wait 12 >/dev/null
+replies
+BLOCK_L=$(ctl messages 512 | jq -r --arg p "$PREFIX_LINE" '(.chat | reverse) as $c | (($c | reverse | index($p)) as $r | if $r == null then empty else ($c | length - 1 - $r) as $i | $c[$i:$i + 5][] end)')
+echo "  lastOpenedBy block for $PREFIX_LINE (parsed from ctl messages):"
+printf '%s\n' "$BLOCK_L" | sed 's/^/    /'
+OBS_L_FIRST=$(printf '%s\n' "$BLOCK_L" | sed -n '2p')
+OBS_L_LAST=$(printf '%s\n' "$BLOCK_L" | sed -n '4p')
+OBS_L_LTICK=$(printf '%s\n' "$BLOCK_L" | sed -n '5p')
+[ "$OBS_L_LAST" = "Last: $PLAYER_NAME" ] \
+    || fail "lastOpenedBy $PLAYER_NAME answered the wrong last-access player: observed line '$OBS_L_LAST' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_L)), expected 'Last: $PLAYER_NAME' (accessing player $PLAYER_NAME, units.txt line: $REG_LINE_V)"
+[ "$OBS_L_FIRST" = "First: $PLAYER_NAME" ] \
+    || fail "lastOpenedBy $PLAYER_NAME answered the wrong first-access player: observed line '$OBS_L_FIRST' under '$PREFIX_LINE' (block: $(printf '%s; ' $BLOCK_L)), expected 'First: $PLAYER_NAME'"
+[ "$OBS_L_LTICK" = "$META_LTICK" ] \
+    || fail "lastOpenedBy $PLAYER_NAME last-access tick '$OBS_L_LTICK' differs from units.txt '$META_LTICK' under '$PREFIX_LINE': '$REG_LINE_V'"
+SEG_L=$(ctl messages 512 | jq -r --argjson n "$((EXP_LAST * 6))" '.chat | reverse | .[length - $n:][]')
+SEG_L_HEADS=$(printf '%s\n' "$SEG_L" | grep -cE '^[0-9a-f]{8}\.\.\.$' || true)
+SEG_L_SEPS=$(printf '%s\n' "$SEG_L" | grep -cFx "$SEP_LINE" || true)
+SEG_L_LASTS=$(printf '%s\n' "$SEG_L" | grep -cFx "Last: $PLAYER_NAME" || true)
+echo "  lastOpenedBy newest segment (parsed): $SEG_L_HEADS block(s) of $EXP_LAST expected; separators $SEG_L_SEPS; 'Last: $PLAYER_NAME' lines $SEG_L_LASTS"
+[ "$SEG_L_HEADS" = "$EXP_LAST" ] && [ "$SEG_L_SEPS" = "$EXP_LAST" ] && [ "$SEG_L_LASTS" = "$EXP_LAST" ] \
+    || fail "lastOpenedBy $PLAYER_NAME segment is not exactly the $EXP_LAST matching block(s): blocks=$SEG_L_HEADS separators=$SEG_L_SEPS last-lines=$SEG_L_LASTS (newest chat: $(ctl messages 16 | jq -c .chat))"
+EMPTY_BEFORE=$(ctl messages 512 | jq '[.chat[] | select(. == "[ ]")] | length')
+say "psu registry firstOpenedBy NoSuchPlayer999"
+ctl wait 12 >/dev/null
+EMPTIES_AFTER=$(ctl messages 512 | jq '[.chat[] | select(. == "[ ]")] | length')
+LAST_LINE=$(ctl messages 16 | jq -r '.chat | first')
+echo "  non-matching firstOpenedBy reply (parsed): newest chat line '$LAST_LINE'; '[ ]' replies in the 512 window $EMPTY_BEFORE -> $EMPTIES_AFTER"
+[ "$LAST_LINE" = "[ ]" ] && [ "$EMPTIES_AFTER" = "$((EMPTY_BEFORE + 1))" ] \
+    || fail "firstOpenedBy NoSuchPlayer999 did not answer exactly '[ ]': newest chat line '$LAST_LINE', '[ ]' replies $EMPTY_BEFORE -> $EMPTIES_AFTER (newest chat: $(ctl messages 16 | jq -c .chat))"
+say "psu registry lastOpenedBy NoSuchPlayer999"
+ctl wait 12 >/dev/null
+LAST_LINE_L=$(ctl messages 16 | jq -r '.chat | first')
+[ "$LAST_LINE_L" = "[ ]" ] \
+    || fail "lastOpenedBy NoSuchPlayer999 did not answer exactly '[ ]': newest chat line '$LAST_LINE_L' (newest chat: $(ctl messages 16 | jq -c .chat))"
+echo "regfilter PASS: /psu registry firstOpenedBy $PLAYER_NAME answered only the $EXP_FIRST matching block(s) (newest segment parsed: $SEG_F_HEADS blocks, every 'First: $PLAYER_NAME', D's block under '$PREFIX_LINE' lines '$OBS_F_FIRST'/'$OBS_F_LAST' exact against units.txt), lastOpenedBy answered only the $EXP_LAST matching block(s) symmetric exact (D's last tick $OBS_L_LTICK vs units.txt $META_LTICK), and both non-matching names answered '[ ]' exact as the newest chat line (parsed from ctl messages)"
+
+echo "== W: tier-4 menu paging: the slots past the sixth row are reachable =="
+# The pin caps one chest menu at six rows (54 slots), so a tier-4 unit's
+# slots 54..63 are only reachable on a second page. The page is part of the
+# open record, so the click mapping and every later in-place refresh keep it.
+# 55 kinds are filled with real /psu put calls (the shipped insert path), so
+# slot 54 is the 55th kind and the page-2 first cell is exactly that slot.
+ctl close >/dev/null 2>&1 || true
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 2 >/dev/null
+PAGE_UNIT=pocketstorage:psu_4
+PAGE_ITEMS=(
+    minecraft:white_wool minecraft:orange_wool minecraft:magenta_wool minecraft:light_blue_wool
+    minecraft:yellow_wool minecraft:lime_wool minecraft:pink_wool minecraft:gray_wool
+    minecraft:light_gray_wool minecraft:cyan_wool minecraft:purple_wool minecraft:blue_wool
+    minecraft:brown_wool minecraft:green_wool minecraft:red_wool minecraft:black_wool
+    minecraft:white_concrete minecraft:orange_concrete minecraft:magenta_concrete minecraft:light_blue_concrete
+    minecraft:yellow_concrete minecraft:lime_concrete minecraft:pink_concrete minecraft:gray_concrete
+    minecraft:light_gray_concrete minecraft:cyan_concrete minecraft:purple_concrete minecraft:blue_concrete
+    minecraft:brown_concrete minecraft:green_concrete minecraft:red_concrete minecraft:black_concrete
+    minecraft:terracotta minecraft:white_terracotta minecraft:orange_terracotta minecraft:yellow_terracotta
+    minecraft:brown_terracotta minecraft:red_terracotta minecraft:light_gray_terracotta minecraft:black_terracotta
+    minecraft:oak_planks minecraft:birch_planks minecraft:spruce_planks minecraft:jungle_planks
+    minecraft:acacia_planks minecraft:dark_oak_planks minecraft:mangrove_planks minecraft:cherry_planks
+    minecraft:stone minecraft:granite minecraft:diorite minecraft:andesite
+    minecraft:glass minecraft:sand minecraft:dirt
+)
+PAGE_KINDS=${#PAGE_ITEMS[@]}
+[ "$PAGE_KINDS" = 55 ] || fail "paging: the fill list is $PAGE_KINDS items, expected 55"
+ctl command "item replace entity @s hotbar.0 with $PAGE_UNIT 1" >/dev/null
+ctl wait 4 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 2 >/dev/null
+for item in "${PAGE_ITEMS[@]}"; do
+    ctl command "give @s $item 1" >/dev/null
+    ctl wait 2 >/dev/null
+    say "psu put $item 1"
+    ctl wait 6 >/dev/null
+done
+read_unit
+[ "$HELD" = "$PAGE_UNIT" ] || fail "paging: the held item is '$HELD', expected $PAGE_UNIT"
+[ "$KINDS" = "$PAGE_KINDS" ] || fail "paging: the tier-4 unit holds $KINDS kinds, expected $PAGE_KINDS"
+SLOT0_BEFORE=$(unit_slot_count 0)
+SLOT54_BEFORE=$(unit_slot_count 54)
+[ "$SLOT0_BEFORE" = 1 ] && [ "$SLOT54_BEFORE" = 1 ] \
+    || fail "paging: slots 0/54 hold $SLOT0_BEFORE/$SLOT54_BEFORE, expected 1/1"
+echo "  the tier-4 unit holds $KINDS kinds; slot 0 ${PAGE_ITEMS[0]} x$SLOT0_BEFORE; slot 54 ${PAGE_ITEMS[54]} x$SLOT54_BEFORE"
+
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+echo "  page-1 title (parsed): $TITLE"
+[ "$TITLE" = "$PAGE_UNIT: 55 of 64 kinds, 55 items (page 1/2)" ] \
+    || fail "paging: page 1's title is '$TITLE', expected '$PAGE_UNIT: 55 of 64 kinds, 55 items (page 1/2)'"
+CELL=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | min' <<<"$MENU")
+[ -n "$CELL" ] || fail "paging: no unit cell in the page-1 menu: $(jq -c '{screen, rows: [.slots[]? | select(.slot >= 300)]}' <<<"$MENU")"
+P1_FIRST=$(jq -r --argjson c "$CELL" '[.slots[]? | select(.slot == $c) | .item] | first // ""' <<<"$MENU")
+P1_LAST=$(jq -r --argjson c "$((CELL + 53))" '[.slots[]? | select(.slot == $c) | .item] | first // ""' <<<"$MENU")
+[ "$P1_FIRST" = "${PAGE_ITEMS[0]}" ] && [ "$P1_LAST" = "${PAGE_ITEMS[53]}" ] \
+    || fail "paging: page 1 shows '$P1_FIRST'..'$P1_LAST', expected ${PAGE_ITEMS[0]}..${PAGE_ITEMS[53]}"
+jq -e --arg item "${PAGE_ITEMS[54]}" '[.slots[]? | select(.slot >= 300 and .item == $item)] | length == 0' <<<"$MENU" >/dev/null \
+    || fail "paging: page 1 already shows slot 54's ${PAGE_ITEMS[54]}"
+
+say "psu page 2"
+ctl wait 12 >/dev/null
+MENU2=$(ctl screen)
+TITLE2=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU2")
+echo "  page-2 title (parsed): $TITLE2"
+[ "$TITLE2" = "$PAGE_UNIT: 55 of 64 kinds, 55 items (page 2/2)" ] \
+    || fail "paging: page 2's title is '$TITLE2', expected '$PAGE_UNIT: 55 of 64 kinds, 55 items (page 2/2)'"
+P2_FIRST=$(jq -r --argjson c "$CELL" '[.slots[]? | select(.slot == $c) | .item] | first // ""' <<<"$MENU2")
+[ "$P2_FIRST" = "${PAGE_ITEMS[54]}" ] \
+    || fail "paging: page 2's first cell shows '$P2_FIRST', expected slot 54's ${PAGE_ITEMS[54]}"
+
+# A padding cell (page-2 index 10, past the tier's 64 slots) moves nothing.
+ctl click-slot "$((CELL + 10))" >/dev/null
+ctl wait 8 >/dev/null
+MENU3=$(ctl screen)
+TITLE3=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU3")
+[ "$TITLE3" = "$TITLE2" ] \
+    || fail "paging: a click on a padding cell changed the title: '$TITLE3' != '$TITLE2'"
+read_unit
+SLOT54_PAD=$(unit_slot_count 54)
+[ "$SLOT54_PAD" = "$SLOT54_BEFORE" ] \
+    || fail "paging: a click on a padding cell moved unit slot 54 ($SLOT54_BEFORE -> $SLOT54_PAD)"
+
+# The real page-2 first cell is unit slot 54: one click withdraws its stack.
+ctl click-slot "$CELL" >/dev/null
+ctl wait 8 >/dev/null
+MENU4=$(ctl screen)
+TITLE4=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU4")
+echo "  still-open title after the page-2 click (parsed): $TITLE4"
+[ "$TITLE4" = "$PAGE_UNIT: 54 of 64 kinds, 54 items (page 2/2)" ] \
+    || fail "paging: the still-open page-2 title after the click is '$TITLE4', expected '$PAGE_UNIT: 54 of 64 kinds, 54 items (page 2/2)'"
+read_unit
+SLOT54_AFTER=$(unit_slot_count 54)
+SLOT0_AFTER=$(unit_slot_count 0)
+if [ "$PAGE_SELFTEST" = 1 ]; then
+    echo "(page-selftest: asserting slot 54 still holds its item)"
+    [ "$SLOT54_AFTER" = "$SLOT54_BEFORE" ] \
+        || fail "page-selftest: slot 54 holds ${SLOT54_AFTER:-nothing} after the page-2 click, the flipped expectation fails as it must"
+fi
+[ "$SLOT54_AFTER" = 0 ] \
+    || fail "paging: unit slot 54 still holds $SLOT54_AFTER after clicking its page-2 cell, expected the stack withdrawn"
+[ "$SLOT0_AFTER" = "$SLOT0_BEFORE" ] \
+    || fail "paging: unit slot 0 changed ($SLOT0_BEFORE -> $SLOT0_AFTER) by a click on page 2's first cell"
+
+# The page survives the click's in-place refresh: a turn back shows page 1.
+say "psu page 1"
+ctl wait 12 >/dev/null
+MENU5=$(ctl screen)
+TITLE5=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU5")
+[ "$TITLE5" = "$PAGE_UNIT: 54 of 64 kinds, 54 items (page 1/2)" ] \
+    || fail "paging: turning back to page 1 titled '$TITLE5', expected '$PAGE_UNIT: 54 of 64 kinds, 54 items (page 1/2)'"
+
+# Out-of-range pages are refused with a parsed line, not a silent no-op.
+say "psu page 3"
+ctl wait 12 >/dev/null
+PAGE_REFUSAL=$(ctl messages 16 | jq -r '.chat[]' | grep -m1 -Fx "Page 3 is out of range (1 to 2)." || true)
+[ -n "$PAGE_REFUSAL" ] \
+    || fail "paging: /psu page 3 drew no 'Page 3 is out of range (1 to 2).' refusal: $(ctl messages 16 | jq -c .chat)"
+ctl close >/dev/null
+ctl wait 6 >/dev/null
+echo "paging PASS: a tier-4 unit filled with 55 kinds pages its menu (page 1 shows slots 0..53, page 2 slots 54..63), a click on page 2's first cell withdrew slot 54's stack while slot 0 stayed untouched, a padding click moved nothing, the title followed in place, and an out-of-range page was refused"
+
+echo "== X: drag clicks over the unit menu distribute the cursor stack =="
+# The pin's native menus receive every QUICK_CRAFT step (ClickType 5: a start,
+# one add per hovered slot, an end), and `ctl drag-at` drives the real client
+# drag state machine (press at the first point, move through the others,
+# release at the last). The unit's cells are synthetic, so the mod itself
+# distributes: vanilla's even split (or one item per slot on a right drag),
+# each slot capped by its room and by what the cursor has left. The menu is a
+# chest screen, so cell centres are computed from the survival inventory
+# screen's parsed slot-0 widget (the same 176-wide, truncated panel; a one-row
+# chest is 132 tall where the inventory is 166, so its top is 17 lower and
+# cell row 0's centre is oy+43 = parsed slot-0 y - 99), and the points are
+# validated in game by a single-point drag round trip before the real drag.
+ctl close >/dev/null 2>&1 || true
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 2 >/dev/null
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 6 >/dev/null
+hold_unit
+ctl command "give @s minecraft:cobblestone 250" >/dev/null
+ctl command "give @s minecraft:dirt 7" >/dev/null
+ctl command "give @s minecraft:stone 5" >/dev/null
+ctl wait 4 >/dev/null
+say "psu put minecraft:cobblestone 250"
+ctl wait 8 >/dev/null
+say "psu put minecraft:dirt 7"
+ctl wait 8 >/dev/null
+say "psu put minecraft:stone 5"
+ctl wait 8 >/dev/null
+read_unit
+[ "${S0_COUNT:-}" = 250 ] && [ "${S1_COUNT:-}" = 7 ] && [ "${S2_COUNT:-}" = 5 ] \
+    || fail "drag: the fixture unit holds ${S0_COUNT:-0}/${S1_COUNT:-0}/${S2_COUNT:-0}, expected 250/7/5"
+
+# Calibrate the chest screen's cell centres from the inventory screen's
+# parsed slot-0 widget (its x is ox+8, its y oy+142).
+ctl open-inventory >/dev/null
+ctl wait 12 >/dev/null
+UI_X=$(ctl ui)
+CAL_X=$(jq -r '.widgets[]? | select(.id == "slot-0") | (.bounds | if type == "array" then .[0] else .x end)' <<<"$UI_X")
+CAL_Y=$(jq -r '.widgets[]? | select(.id == "slot-0") | (.bounds | if type == "array" then .[1] else .y end)' <<<"$UI_X")
+echo "  inventory slot-0 bounds origin (parsed): $CAL_X $CAL_Y"
+[ -n "$CAL_X" ] && [ -n "$CAL_Y" ] && [ "$CAL_X" != null ] && [ "$CAL_Y" != null ] \
+    || fail "no parsed slot-0 widget bounds in the inventory: $(jq -c '[.widgets[]? | select(.id | startswith("slot-")) | {id, bounds}] | .[0:4]' <<<"$UI_X")"
+ctl close >/dev/null
+ctl wait 8 >/dev/null
+cell_x() { jq -rn --argjson x "$CAL_X" --argjson c "$1" '$x + 8 + 18 * $c | floor'; }
+cell_y() { jq -rn --argjson y "$CAL_Y" --argjson r "$1" '$y - 99 + 18 * $r | floor'; }
+
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+jq -e '.screen == "container"' <<<"$MENU" >/dev/null \
+    || fail "drag: /psu open did not open a container menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+[ "$TITLE" = "$UNIT: 3 of $SLOTS kinds, 262 items" ] \
+    || fail "drag: the menu title is '$TITLE', expected '$UNIT: 3 of $SLOTS kinds, 262 items'"
+CELLS=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | length' <<<"$MENU")
+[ "$CELLS" = 9 ] || fail "drag: the tier-1 menu shows $CELLS unit cells, expected 9 (8 slots + padding)"
+
+# The computed points are validated in game first: one point is a plain
+# click, so a single-point drag on cell 2 withdraws its 5 stone and the next
+# one puts them back. A wrong arithmetic would move nothing here.
+PX=$(cell_x 2)
+PY=$(cell_y 0)
+echo "  cell-2 centre (computed): $PX $PY"
+ctl drag-at "$PX" "$PY" >/dev/null
+ctl wait 8 >/dev/null
+CARRIED=$(ctl screen | jq -c '(.carried // .cursor // null)')
+echo "  carried after the validation click (parsed): $CARRIED"
+[ "$(jq -r '.item // ""' <<<"$CARRIED")" = "minecraft:stone" ] \
+    && [ "$(jq -r '.count // 0' <<<"$CARRIED")" = 5 ] \
+    || fail "the computed cell-2 point $PX $PY did not withdraw the 5 stone: carried $CARRIED"
+ctl drag-at "$PX" "$PY" >/dev/null
+ctl wait 8 >/dev/null
+CARRIED=$(ctl screen | jq -c '(.carried // .cursor // null)')
+[ "$CARRIED" = null ] || fail "the validation deposit left $CARRIED on the cursor, expected empty"
+read_unit
+[ "${S2_COUNT:-}" = 5 ] || fail "the validation round trip lost stone: slot 2 holds ${S2_COUNT:-nothing}, expected 5"
+echo "  the single-point drag round trip put the 5 stone back: the computed points are the cells"
+
+# Load a 64-cobblestone cursor from a player slot of the same menu.
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 4 >/dev/null
+MENU=$(ctl screen)
+PSLOT=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU")
+[ -n "$PSLOT" ] || fail "no 64-cobblestone player slot in the menu: $(jq -c '[.slots[]? | select(.slot < 300 and .item != null)] | .[0:6]' <<<"$MENU")"
+ctl click-slot "$PSLOT" >/dev/null
+ctl wait 8 >/dev/null
+CARRIED=$(ctl screen | jq -c '(.carried // .cursor // null)')
+echo "  carried after picking the 64-cobblestone player slot up (parsed): $CARRIED"
+[ "$(jq -r '.item // ""' <<<"$CARRIED")" = "minecraft:cobblestone" ] \
+    && [ "$(jq -r '.count // 0' <<<"$CARRIED")" = 64 ] \
+    || fail "the cursor does not hold 64 cobblestone before the drag: $CARRIED"
+
+# The drag: press on cell 0 (matching, 250/255), cross cell 4 (empty), release.
+D0X=$(cell_x 0); D0Y=$(cell_y 0); D1X=$(cell_x 4); D1Y=$(cell_y 0)
+echo "  drag points (computed): $D0X $D0Y -> $D1X $D1Y"
+ctl drag-at "$D0X" "$D0Y" "$D1X" "$D1Y" >/dev/null
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+CARRIED=$(jq -c '(.carried // .cursor // null)' <<<"$MENU")
+echo "  after the drag: title '$TITLE', carried $CARRIED"
+[ "$TITLE" = "$UNIT: 4 of $SLOTS kinds, 299 items" ] \
+    || fail "drag: the still-open title after the drag is '$TITLE', expected '$UNIT: 4 of $SLOTS kinds, 299 items' (250+7+5 + the 37 deposited)"
+[ "$(jq -r '.count // 0' <<<"$CARRIED")" = 27 ] \
+    || fail "drag: the cursor holds $(jq -r '.count // 0' <<<"$CARRIED") after the drag, expected 27 (64 - 37 deposited)"
+# Fresh parse of every slot (the component lists filled slots in order).
+read_drag() {
+    unset S0_SLOT S0_ITEM S0_COUNT S1_SLOT S1_ITEM S1_COUNT S2_SLOT S2_ITEM S2_COUNT S3_SLOT S3_ITEM S3_COUNT S4_SLOT S4_ITEM S4_COUNT S5_SLOT S5_ITEM S5_COUNT S6_SLOT S6_ITEM S6_COUNT S7_SLOT S7_ITEM S7_COUNT
+    eval "$(ctl inventory | python3 "$PORT/tools/unit_state.py")"
+}
+count_at() {
+    local i var
+    for i in 0 1 2 3 4 5 6 7; do
+        var="S${i}_SLOT"
+        [ "${!var:-}" = "$1" ] || continue
+        var="S${i}_COUNT"
+        printf '%s' "${!var}"
+        return 0
+    done
+    printf '0'
+}
+read_drag
+D_S0=$(count_at 0); D_S1=$(count_at 1); D_S2=$(count_at 2); D_S4=$(count_at 4); D_S5=$(count_at 5)
+echo "  the unit after the drag: slot0 $D_S0, slot1 $D_S1, slot2 $D_S2, slot4 $D_S4, slot5 $D_S5"
+[ "$D_S0" = 255 ] || fail "drag: slot 0 holds ${D_S0:-nothing} cobblestone after the drag, expected 255 (250 + its 5 room)"
+[ "$D_S1" = 7 ] || fail "drag: the untouched dirt slot changed to ${D_S1:-nothing}, expected 7"
+[ "$D_S2" = 5 ] || fail "drag: the untouched stone slot changed to ${D_S2:-nothing}, expected 5"
+[ "$D_S5" = 0 ] || fail "drag: the undragged cell 5 took $D_S5 cobblestone, expected 0"
+if [ "$DRAG_SELFTEST" = 1 ]; then
+    echo "(drag-selftest: asserting slot 4 holds 999) (selftest: must fail)"
+    [ "$D_S4" = 999 ] || fail "drag-selftest: slot 4 holds ${D_S4:-nothing} after the drag, expected 999 (selftest: must fail)"
+fi
+[ "$D_S4" = 32 ] || fail "drag: slot 4 holds ${D_S4:-nothing} after the drag, expected 32 (the empty slot's half of 64)"
+DRAG_TOTAL=$((D_S0 - 250 + D_S4))
+echo "  deposited arithmetic: (255 - 250) + 32 = $DRAG_TOTAL, cursor 64 - $DRAG_TOTAL = $((64 - DRAG_TOTAL))"
+[ $((64 - DRAG_TOTAL)) = 27 ] || fail "the deposited total $DRAG_TOTAL does not account for the cursor drop (64 -> 27)"
+DRAG_SHOT=${PSU_DRAG_PNG:-${SHOT_DIR:-/tmp/opencode}/pocketstorage-drag.png}
+mkdir -p "$(dirname "$DRAG_SHOT")"
+ctl screenshot "$DRAG_SHOT" >/dev/null 2>&1 || echo "  (the drag screenshot did not run)"
+echo "  drag screenshot: $DRAG_SHOT"
+ctl close >/dev/null
+ctl wait 6 >/dev/null
+echo "drag PASS: with a 64-cobblestone cursor a left drag across the matching 250/255 cell and an empty cell deposited exactly 5 and 32 (the parsed component 255 and a new 32-entry), the cursor dropped 64 -> 27 by exactly the deposited total, untouched slots kept 7 dirt and 5 stone, the still-open title read 4 of 8 kinds, 299 items, and the single-point validation round trip proved the computed cell points"
+
+echo "== X2: a drag crossing a player inventory cell fills the unit and the player cell =="
+# The same drag, but its second point is one of the player's own menu cells.
+# Vanilla splits the 64 cursor over both collected slots (32 each): the unit
+# takes only its 5 room into slot 0, the player cell takes its 32 through the
+# real menu slot, and 64 - 5 - 32 = 27 stay on the cursor. Nothing is voided:
+# the player cell's place caps the write at its own stack limit.
+ctl close >/dev/null 2>&1 || true
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 2 >/dev/null
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 6 >/dev/null
+hold_unit
+ctl command "give @s minecraft:cobblestone 250" >/dev/null
+ctl command "give @s minecraft:dirt 7" >/dev/null
+ctl command "give @s minecraft:stone 5" >/dev/null
+ctl wait 4 >/dev/null
+say "psu put minecraft:cobblestone 250"
+ctl wait 8 >/dev/null
+say "psu put minecraft:dirt 7"
+ctl wait 8 >/dev/null
+say "psu put minecraft:stone 5"
+ctl wait 8 >/dev/null
+read_unit
+[ "${S0_COUNT:-}" = 250 ] && [ "${S1_COUNT:-}" = 7 ] && [ "${S2_COUNT:-}" = 5 ] \
+    || fail "dragplayer: the fixture unit holds ${S0_COUNT:-0}/${S1_COUNT:-0}/${S2_COUNT:-0}, expected 250/7/5"
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+jq -e '.screen == "container"' <<<"$MENU" >/dev/null \
+    || fail "dragplayer: /psu open did not open a container menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+CELLS=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | length' <<<"$MENU")
+ROWS=$(( (CELLS + 8) / 9 ))
+[ "$ROWS" -ge 1 ] || fail "dragplayer: no unit cells in the menu"
+# A 64-cobblestone cursor, picked up from a player cell of the same menu.
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 4 >/dev/null
+MENU=$(ctl screen)
+SRC=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU")
+[ -n "$SRC" ] || fail "dragplayer: no 64-cobblestone player slot in the menu: $(jq -c '[.slots[]? | select(.slot < 300 and (.item // null) != null)] | .[0:6]' <<<"$MENU")"
+ctl click-slot "$SRC" >/dev/null
+ctl wait 8 >/dev/null
+CARRIED=$(ctl screen | jq -c '(.carried // .cursor // null)')
+echo "  carried after picking the 64-cobblestone player slot up (parsed): $CARRIED"
+[ "$(jq -r '.item // ""' <<<"$CARRIED")" = "minecraft:cobblestone" ] \
+    && [ "$(jq -r '.count // 0' <<<"$CARRIED")" = 64 ] \
+    || fail "dragplayer: the cursor does not hold 64 cobblestone before the drag: $CARRIED"
+# An empty player cell of the same menu (its `.slot` is the inventory index).
+EMPTY=$(ctl screen | jq -r '[.slots[]? | select(.slot < 300 and (.item // null) == null) | .slot] | first // empty')
+[ -n "$EMPTY" ] || fail "dragplayer: no empty player cell in the menu"
+# Its centre, from the parsed inventory slot-0 origin: 18 px cells; the player
+# inventory grid sits at y 84+shift (hotbar 142+shift) inside the chest panel,
+# shift = 1 + (rows - 3) * 18, and the chest panel's top is 26 - 9*rows below
+# the inventory panel's (both centred: 166 vs 114+18*rows tall).
+if [ "$EMPTY" -lt 9 ]; then
+    COL=$EMPTY
+    OFF_Y=$(( -19 + 9 * ROWS ))
+else
+    COL=$(( (EMPTY - 9) % 9 ))
+    OFF_Y=$(( -77 + 9 * ROWS + 18 * ((EMPTY - 9) / 9) ))
+fi
+PX=$(jq -rn --argjson x "$CAL_X" --argjson c "$COL" '$x + 8 + 18 * $c | floor')
+PY=$(jq -rn --argjson y "$CAL_Y" --argjson o "$OFF_Y" '$y + $o | floor')
+echo "  player cell $EMPTY centre (computed): $PX $PY"
+D0X=$(cell_x 0); D0Y=$(cell_y 0)
+echo "  drag points (computed): $D0X $D0Y -> $PX $PY"
+ctl drag-at "$D0X" "$D0Y" "$PX" "$PY" >/dev/null
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+CARRIED=$(jq -c '(.carried // .cursor // null)' <<<"$MENU")
+P_COUNT=$(jq -r --argjson cell "$EMPTY" '[.slots[]? | select(.slot == $cell) | .count] | first // 0' <<<"$MENU")
+echo "  after the drag: title '$TITLE', carried $CARRIED, player cell $EMPTY holds $P_COUNT"
+[ "$TITLE" = "$UNIT: 3 of $SLOTS kinds, 267 items" ] \
+    || fail "dragplayer: the still-open title after the drag is '$TITLE', expected '$UNIT: 3 of $SLOTS kinds, 267 items' (262 + the unit's 5)"
+[ "$(jq -r '.count // 0' <<<"$CARRIED")" = 27 ] \
+    || fail "dragplayer: the cursor holds $(jq -r '.count // 0' <<<"$CARRIED") after the drag, expected 27 (64 - 5 - 32)"
+read_drag
+D_S0=$(count_at 0)
+[ "$D_S0" = 255 ] || fail "dragplayer: slot 0 holds ${D_S0:-nothing} after the drag, expected 255 (250 + its 5 room)"
+if [ "$DRAGPLAYER_SELFTEST" = 1 ]; then
+    echo "(dragplayer-selftest: asserting the player cell holds 999) (selftest: must fail)"
+    [ "$P_COUNT" = 999 ] || fail "dragplayer-selftest: the player cell holds $P_COUNT after the drag, expected 999 (selftest: must fail)"
+fi
+[ "$P_COUNT" = 32 ] || fail "dragplayer: the player cell holds $P_COUNT after the drag, expected 32 (its even share of 64)"
+echo "dragplayer PASS: with a 64-cobblestone cursor a left drag across the matching 250/255 unit cell and an empty player cell gave the unit exactly its 5 room (parsed component 255) and the player cell its 32 even share (parsed 32), the cursor dropped 64 -> 27 by exactly both deposits, and the still-open title read 3 of 8 kinds, 267 items"
+ctl close >/dev/null
+ctl wait 6 >/dev/null
+
+echo "== X3: right drags put one item into each dragged cell =="
+# A right drag is vanilla's single-item distribution: every collected slot
+# takes exactly one item (quick_craft_count kind 1), capped by its room and by
+# what the cursor has left. The fixture is X's (250/7/5 in slots 0/1/2); the
+# first drag serves cell 0 (matching, 5 room) and cell 4 (empty), the second
+# serves cell 0 and one empty player menu cell.
+ctl close >/dev/null 2>&1 || true
+ctl command "execute in minecraft:the_end run tp @s $X0.5 101 0.5 0 -90" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 2 >/dev/null
+ctl command "gamemode survival @s" >/dev/null
+ctl wait 6 >/dev/null
+hold_unit
+ctl command "give @s minecraft:cobblestone 250" >/dev/null
+ctl command "give @s minecraft:dirt 7" >/dev/null
+ctl command "give @s minecraft:stone 5" >/dev/null
+ctl wait 4 >/dev/null
+say "psu put minecraft:cobblestone 250"
+ctl wait 8 >/dev/null
+say "psu put minecraft:dirt 7"
+ctl wait 8 >/dev/null
+say "psu put minecraft:stone 5"
+ctl wait 8 >/dev/null
+read_unit
+[ "${S0_COUNT:-}" = 250 ] && [ "${S1_COUNT:-}" = 7 ] && [ "${S2_COUNT:-}" = 5 ] \
+    || fail "dragsingle: the fixture unit holds ${S0_COUNT:-0}/${S1_COUNT:-0}/${S2_COUNT:-0}, expected 250/7/5"
+say "psu open"
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+jq -e '.screen == "container"' <<<"$MENU" >/dev/null \
+    || fail "dragsingle: /psu open did not open a container menu: $(jq -c '{screen, title: [.title[]?.text]}' <<<"$MENU")"
+CELLS=$(jq -r '[.slots[]? | select(.slot >= 300) | .slot] | length' <<<"$MENU")
+ROWS=$(( (CELLS + 8) / 9 ))
+[ "$ROWS" -ge 1 ] || fail "dragsingle: no unit cells in the menu"
+# A 64-cobblestone cursor, picked up from a player cell of the same menu.
+ctl command "give @s minecraft:cobblestone 64" >/dev/null
+ctl wait 4 >/dev/null
+MENU=$(ctl screen)
+SRC=$(jq -r '[.slots[]? | select(.slot < 300 and .item == "minecraft:cobblestone" and .count == 64) | .slot] | first // empty' <<<"$MENU")
+[ -n "$SRC" ] || fail "dragsingle: no 64-cobblestone player slot in the menu: $(jq -c '[.slots[]? | select(.slot < 300 and (.item // null) != null)] | .[0:6]' <<<"$MENU")"
+ctl click-slot "$SRC" >/dev/null
+ctl wait 8 >/dev/null
+CARRIED=$(ctl screen | jq -c '(.carried // .cursor // null)')
+echo "  carried after picking the 64-cobblestone player slot up (parsed): $CARRIED"
+[ "$(jq -r '.item // ""' <<<"$CARRIED")" = "minecraft:cobblestone" ] \
+    && [ "$(jq -r '.count // 0' <<<"$CARRIED")" = 64 ] \
+    || fail "dragsingle: the cursor does not hold 64 cobblestone before the right drag: $CARRIED"
+# The right drag: press on cell 0 (matching, 250/255), cross cell 4 (empty), release.
+D0X=$(cell_x 0); D0Y=$(cell_y 0); D1X=$(cell_x 4); D1Y=$(cell_y 0)
+echo "  right-drag points (computed): $D0X $D0Y -> $D1X $D1Y"
+ctl drag-at right "$D0X" "$D0Y" "$D1X" "$D1Y" >/dev/null
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+CARRIED=$(jq -c '(.carried // .cursor // null)' <<<"$MENU")
+echo "  after the right drag: title '$TITLE', carried $CARRIED"
+[ "$TITLE" = "$UNIT: 4 of $SLOTS kinds, 264 items" ] \
+    || fail "dragsingle: the still-open title after the right drag is '$TITLE', expected '$UNIT: 4 of $SLOTS kinds, 264 items' (262 + one in each of two cells)"
+[ "$(jq -r '.count // 0' <<<"$CARRIED")" = 62 ] \
+    || fail "dragsingle: the cursor holds $(jq -r '.count // 0' <<<"$CARRIED") after the right drag, expected 62 (64 - 2 deposited)"
+read_drag
+D3_S0=$(count_at 0); D3_S1=$(count_at 1); D3_S2=$(count_at 2); D3_S4=$(count_at 4); D3_S5=$(count_at 5)
+echo "  the unit after the right drag: slot0 $D3_S0, slot1 $D3_S1, slot2 $D3_S2, slot4 $D3_S4, slot5 $D3_S5"
+[ "$D3_S1" = 7 ] || fail "dragsingle: the untouched dirt slot changed to ${D3_S1:-nothing}, expected 7"
+[ "$D3_S2" = 5 ] || fail "dragsingle: the untouched stone slot changed to ${D3_S2:-nothing}, expected 5"
+[ "$D3_S5" = 0 ] || fail "dragsingle: the undragged cell 5 took $D3_S5 cobblestone, expected 0"
+DS_TOTAL=$((D3_S0 - 250 + D3_S4))
+echo "  deposited arithmetic: (251 - 250) + 1 = $DS_TOTAL, cursor 64 - $DS_TOTAL = $((64 - DS_TOTAL))"
+if [ "$DRAGSINGLE_SELFTEST" = 1 ]; then
+    echo "(dragsingle-selftest: asserting the deposited total is 999) (selftest: must fail)"
+    [ "$DS_TOTAL" = 999 ] || fail "dragsingle-selftest: the deposited total is $DS_TOTAL after the right drag, expected 999 (selftest: must fail)"
+fi
+[ "$D3_S0" = 251 ] || fail "dragsingle: slot 0 holds ${D3_S0:-nothing} after the right drag, expected 251 (250 + one)"
+[ "$D3_S4" = 1 ] || fail "dragsingle: slot 4 holds ${D3_S4:-nothing} after the right drag, expected 1 (one item)"
+[ $((64 - DS_TOTAL)) = 62 ] || fail "the deposited total $DS_TOTAL does not account for the cursor drop (64 -> 62)"
+# The second right drag crosses one unit cell and one empty player menu cell.
+# The player cell is a hotbar one: that row's centre formula is the branch X2
+# proved in game.
+EMPTY=$(ctl screen | jq -r '[.slots[]? | select(.slot < 9 and (.item // null) == null) | .slot] | first // empty')
+[ -n "$EMPTY" ] || fail "dragsingle: no empty player cell in the menu"
+if [ "$EMPTY" -lt 9 ]; then
+    COL=$EMPTY
+    OFF_Y=$(( -19 + 9 * ROWS ))
+else
+    COL=$(( (EMPTY - 9) % 9 ))
+    OFF_Y=$(( -77 + 9 * ROWS + 18 * ((EMPTY - 9) / 9) ))
+fi
+PX=$(jq -rn --argjson x "$CAL_X" --argjson c "$COL" '$x + 8 + 18 * $c | floor')
+PY=$(jq -rn --argjson y "$CAL_Y" --argjson o "$OFF_Y" '$y + $o | floor')
+echo "  player cell $EMPTY centre (computed): $PX $PY"
+D0X=$(cell_x 0); D0Y=$(cell_y 0)
+echo "  right-drag points (computed): $D0X $D0Y -> $PX $PY"
+ctl drag-at right "$D0X" "$D0Y" "$PX" "$PY" >/dev/null
+ctl wait 12 >/dev/null
+MENU=$(ctl screen)
+TITLE=$(jq -r '[.title[]?.text] | join("")' <<<"$MENU")
+CARRIED=$(jq -c '(.carried // .cursor // null)' <<<"$MENU")
+P_COUNT=$(jq -r --argjson cell "$EMPTY" '[.slots[]? | select(.slot == $cell) | .count] | first // 0' <<<"$MENU")
+echo "  after the unit+player right drag: title '$TITLE', carried $CARRIED, player cell $EMPTY holds $P_COUNT"
+[ "$TITLE" = "$UNIT: 4 of $SLOTS kinds, 265 items" ] \
+    || fail "dragsingle: the still-open title after the unit+player right drag is '$TITLE', expected '$UNIT: 4 of $SLOTS kinds, 265 items' (264 + the unit's one)"
+[ "$(jq -r '.count // 0' <<<"$CARRIED")" = 60 ] \
+    || fail "dragsingle: the cursor holds $(jq -r '.count // 0' <<<"$CARRIED") after the unit+player right drag, expected 60 (62 - 2 deposited)"
+read_drag
+D4_S0=$(count_at 0)
+[ "$D4_S0" = 252 ] || fail "dragsingle: slot 0 holds ${D4_S0:-nothing} after the second right drag, expected 252 (251 + one)"
+[ "$P_COUNT" = 1 ] || fail "dragsingle: the player cell holds $P_COUNT after the right drag, expected 1 (one item)"
+DRAGSINGLE_SHOT=${PSU_DRAGSINGLE_PNG:-${SHOT_DIR:-/tmp/opencode}/pocketstorage-dragsingle.png}
+mkdir -p "$(dirname "$DRAGSINGLE_SHOT")"
+ctl screenshot "$DRAGSINGLE_SHOT" >/dev/null 2>&1 || echo "  (the right-drag screenshot did not run)"
+echo "  right-drag screenshot: $DRAGSINGLE_SHOT"
+ctl close >/dev/null
+ctl wait 6 >/dev/null
+echo "dragsingle PASS: with a 64-cobblestone cursor a right drag across the matching 250/255 cell and an empty cell put exactly one item into each (the parsed component 251 and a new 1-entry), the cursor dropped 64 -> 62 by exactly those 2, untouched slots kept 7 dirt and 5 stone, and the still-open title read 4 of 8 kinds, 264 items; a second right drag over one unit cell and one empty player cell gave the unit one more (252) and the player cell one through its real menu slot, the cursor 62 -> 60 and the still-open title 4 of 8 kinds, 265 items"
+
+echo "PASS: the unit registers and holds nothing, reports 8 kinds of 255, fills one slot to exactly 255 and refuses the other 45, takes a second kind in the next slot, deposits all but one of each kind into a chest (254 + 9), withdraws exactly the kinds it holds (the chest's dirt stays), a plain diamond deposits nothing, a locked chest refuses both transfers, both the drop/pickup and the relaunch keep 255 diamonds and 10 cobblestone, the unit's menu opens by command and by plain use with its exact title and kinds, one stack withdraws (255 to 191) and deposits back (191 to 255) through menu clicks with the inventory exact at both ends, the carried tier-1 recipe crafts in a table, and the jar's gold/diamond/nether-star upgrades make tiers 2, 3 and 4 each keeping the unit's 30 diamonds while a tier-4 unit in the tier-2 pattern makes nothing, and pickup absorption takes a dropped 64 into a 250/255 diamond slot as 255 with the ground entity gone and 59 voided while a kind the unit does not hold is never absorbed, and the tooltip draws tier 1's exact capacity line with both sneak-click hints over the unit slot under Shift (neither over a plain diamond, only the press-Shift prompt without it), and each unit carries its own uuid minted on first inventory tick, distinct per unit and preserved across ticks, drop/pickup and the upgrades, shown as ID: <first 8> under advanced tooltips over the unit and never over a plain diamond, and /psu open <uuid> opens the carried unit it names (the second unit's exact title and slot while the held first unit is untouched) while an unknown uuid is refused with no menu, and a click in that by-uuid menu moves the named second unit only (its cobblestone stack out, the held first unit byte-identical) with /psu list <uuid> answering its exact post-click totals and refusing an unknown uuid, and a click that moves items re-titles the still-open by-uuid menu in place (withdraw to 1 kind, 5 items and deposit back to 2 kinds, 12 items, both read parsed without closing, the withdrawn stack staying on the cursor and the held first unit byte-identical, and shift-clicking a unit slot gives its stack to the inventory (cobblestone out with the still-open title following, an empty-slot shift-click moving nothing, and the last kind out to an empty unit, the held first unit byte-identical throughout), and shift-clicking a player slot deposits what fits into the unit with the remainder staying in that slot (250/255 topped up by exactly 5 of a 64-stack with 59 left behind, a full slot taking nothing whole, the held first unit byte-identical throughout), and shift-clicking a player stack into a dirt-only unit deposits the whole stack into its first empty slot (64 cobblestone into its first empty slot beside the dirt, clicked slot emptied, title following, held unit untouched), and the world registry records each minted unit's location (parsed from its units.txt dropped line) and /psu recover <uuid> gives the dropped unit back byte-identical with the ground entity gone while a carried or unknown uuid is refused parsed with no duplication, and the registry listing answers [ ] when empty while a minted-then-opened unit's line names its accessing player with both access ticks exact against units.txt, and the registry filters answer only the matching player's blocks for firstOpenedBy and lastOpenedBy (non-matching names answer [ ] exact) (parsed from ctl messages), and a left drag across a matching 250/255 cell and an empty cell deposits exactly the even shares (5 and 32, cursor 64 -> 27, untouched slots kept, still-open title followed) with the computed cell points validated in game first, and a left drag across a matching 250/255 unit cell and an empty player inventory cell gives the unit its 5 room while the player cell takes its 32 even share through its real menu slot (cursor 64 -> 27 by both, still-open title 267 items), the player-cell count inverted by the DRAGPLAYER selftest leg, and a right drag putting exactly one item into each dragged cell (the 250/255 cell to 251 and an empty cell to 1, cursor 64 -> 62, untouched slots kept, still-open title followed) with its deposited total inverted by the DRAGSINGLE selftest leg, and a second right drag over one unit cell and one empty player cell giving the unit one more and the player cell one through its real menu slot (cursor 62 -> 60, still-open title 265 items)"
